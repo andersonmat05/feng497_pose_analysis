@@ -1,135 +1,17 @@
-import argparse
-import base64
-import csv
 import math
-import time
-import tkinter as tk
-from pathlib import Path
-from typing import Optional, Sequence
 
 import cv2
-import PySimpleGUI as sg
-from huggingface_hub import hf_hub_download
-import mediapipe as mp
 import numpy as np
-from mediapipe.tasks import python
-from mediapipe.tasks.python import vision
-
-MODEL_REPO = 'litert-community/MediaPipe-PoseLandmarker-Heavy'
-MODEL_FILENAME = 'pose_landmarker_heavy.task'
-
-DELEGATES = {
-    'cpu': python.BaseOptions.Delegate.CPU,
-    'gpu': python.BaseOptions.Delegate.GPU,
-}
 
 
-def calculate_preview_size(frame_width, frame_height, max_width, max_height):
-  """Fit a source frame within screen bounds without enlarging it."""
-  scale = min(1, max_width / frame_width, max_height / frame_height)
-  return max(1, int(round(frame_width * scale))), max(1, int(round(frame_height * scale)))
-
-
-def fit_preview_frame(frame, canvas_width, canvas_height):
-  """Resize a frame to a canvas while preserving its aspect ratio."""
-  frame_height, frame_width = frame.shape[:2]
-  canvas_width, canvas_height = max(1, int(canvas_width)), max(1, int(canvas_height))
-  scale = min(canvas_width / frame_width, canvas_height / frame_height)
-  width = max(1, min(canvas_width, int(round(frame_width * scale))))
-  height = max(1, min(canvas_height, int(round(frame_height * scale))))
-  if (width, height) != (frame_width, frame_height):
-    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
-    frame = cv2.resize(frame, (width, height), interpolation=interpolation)
-  canvas = np.zeros((canvas_height, canvas_width, 3), dtype=frame.dtype)
-  x, y = (canvas_width - width) // 2, (canvas_height - height) // 2
-  canvas[y:y + height, x:x + width] = frame
-  return canvas
-
-
-def get_screen_work_area(root):
-  """Return the desktop work area, falling back to Tk's screen dimensions."""
-  try:
-    import ctypes
-    from ctypes import wintypes
-
-    rect = wintypes.RECT()
-    if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
-      return rect.right - rect.left, rect.bottom - rect.top
-  except Exception:
-    pass
-  return root.winfo_screenwidth(), root.winfo_screenheight()
-
-
-class VideoPreview:
-  """Resizable Tk preview that letterboxes frames and supports fullscreen."""
-
-  def __init__(self, frame_width, frame_height):
-    self.root = tk.Tk()
-    screen_width, screen_height = get_screen_work_area(self.root)
-    max_width, max_height = int(screen_width * 0.9), int(screen_height * 0.82)
-    width, height = calculate_preview_size(frame_width, frame_height, max_width, max_height)
-    self.windowed_geometry = f'{width}x{height}'
-    self.root.title('Pose Landmarker')
-    self.root.geometry(self.windowed_geometry)
-    self.canvas = tk.Canvas(self.root, background='black', highlightthickness=0)
-    self.canvas.pack(fill=tk.BOTH, expand=True)
-    self.image_item = None
-    self.photo = None
-    self.closed = False
-    self.fullscreen = False
-    self.root.protocol('WM_DELETE_WINDOW', self.close)
-    self.root.bind_all('<KeyPress-q>', self.close)
-    self.root.bind_all('<KeyPress-Q>', self.close)
-    self.root.bind_all('<F11>', self.toggle_fullscreen)
-    self.root.bind_all('<KeyPress-f>', self.toggle_fullscreen)
-    self.root.bind_all('<KeyPress-F>', self.toggle_fullscreen)
-    self.root.bind_all('<Escape>', self.leave_fullscreen)
-
-  def toggle_fullscreen(self, _event=None):
-    self.fullscreen = not self.fullscreen
-    self.root.attributes('-fullscreen', self.fullscreen)
-    if not self.fullscreen:
-      self.root.geometry(self.windowed_geometry)
-    return 'break'
-
-  def leave_fullscreen(self, _event=None):
-    if self.fullscreen:
-      self.fullscreen = False
-      self.root.attributes('-fullscreen', False)
-      self.root.geometry(self.windowed_geometry)
-    return 'break'
-
-  def close(self, _event=None):
-    if not self.closed:
-      self.closed = True
-      self.root.destroy()
-    return 'break'
-
-  def show(self, frame):
-    if self.closed:
-      return False
-    try:
-      self.root.update_idletasks()
-      canvas_frame = fit_preview_frame(frame, self.canvas.winfo_width(), self.canvas.winfo_height())
-      bgr_frame = cv2.cvtColor(canvas_frame, cv2.COLOR_RGB2BGR)
-      success, encoded = cv2.imencode('.png', bgr_frame)
-      if success:
-        data = base64.b64encode(encoded.tobytes()).decode('ascii')
-        self.photo = tk.PhotoImage(data=data, format='png', master=self.root)
-        if self.image_item is None:
-          self.image_item = self.canvas.create_image(0, 0, anchor='nw', image=self.photo)
-        else:
-          self.canvas.itemconfigure(self.image_item, image=self.photo)
-      self.root.update()
-    except tk.TclError:
-      try:
-        root_exists = self.root.winfo_exists()
-      except tk.TclError:
-        root_exists = False
-      if root_exists:
-        raise
-      self.closed = True
-    return not self.closed
+_POSE_CONNECTIONS = (
+    (0, 1), (1, 3), (0, 2), (2, 4), (0, 5), (5, 7), (7, 9),
+    (5, 6), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15), (15, 17), (15, 19), (15, 21), (17, 19),
+    (12, 14), (14, 16), (16, 18), (16, 20), (16, 22), (18, 20),
+    (11, 23), (12, 24), (23, 24), (23, 25), (25, 27), (27, 29),
+    (29, 31), (27, 31), (24, 26), (26, 28), (28, 30), (30, 32),
+    (28, 32))
 
 
 def _unit_vector(vector):
@@ -262,6 +144,99 @@ def draw_bone(img, start, end, basis):
       cv2.line(img, rings[0][i], rings[1][i], (0, 255, 0), 1, cv2.LINE_AA)
 
 
+def draw_world_skeleton(img, world_landmarks):
+  """Draw a confidence-colored 3D pose in a fixed-angle top-right inset."""
+  height, width = img.shape[:2]
+  points = {}
+  confidences = {}
+  for index, landmark in enumerate(world_landmarks[:33]):
+    if not 11 <= index <= 24:
+      continue
+    try:
+      point = np.asarray((landmark.x, landmark.y, landmark.z), dtype=float)
+    except (AttributeError, TypeError, ValueError):
+      continue
+    if point.shape != (3,) or not np.isfinite(point).all():
+      continue
+    try:
+      confidence = float(getattr(landmark, 'visibility', 0.0))
+    except (TypeError, ValueError):
+      confidence = 0.0
+    points[index] = point
+    confidences[index] = (float(np.clip(confidence, 0.0, 1.0))
+                          if math.isfinite(confidence) else 0.0)
+  if not points:
+    return
+
+  hip_points = [points[index] for index in (23, 24) if index in points]
+  origin = np.mean(hip_points, axis=0) if hip_points else np.mean(list(points.values()), axis=0)
+  yaw, pitch = math.radians(25), math.radians(15)
+  cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+  cos_pitch, sin_pitch = math.cos(pitch), math.sin(pitch)
+  projected = {}
+  for index, point in points.items():
+    x, y, z = point - origin
+    camera_x = cos_yaw * x - sin_yaw * z
+    camera_depth = sin_yaw * x + cos_yaw * z
+    camera_y = cos_pitch * y - sin_pitch * camera_depth
+    projected[index] = (camera_x, camera_y)
+
+  inset_width = max(1, int(width * 0.28))
+  inset_height = max(1, int(height * 0.42))
+  margin = max(2, int(min(width, height) * 0.02))
+  inner_width = max(1, inset_width - 2 * margin)
+  inner_height = max(1, inset_height - 2 * margin)
+  reference_size = 2.0
+  scale = min(inner_width / reference_size, inner_height / reference_size)
+  center_x = width - margin - inset_width / 2
+  center_y = margin + inset_height / 2
+  pixels = {
+      index: (int(round(center_x + point[0] * scale)),
+              int(round(center_y + point[1] * scale)))
+      for index, point in projected.items()}
+
+  grid_corners = [(cos_yaw * x - sin_yaw * z,
+                   -sin_pitch * (sin_yaw * x + cos_yaw * z))
+                  for x in (-1, 1) for z in (-1, 1)]
+  max_grid_x = max(abs(point[0]) for point in grid_corners)
+  max_grid_y = max(abs(point[1]) for point in grid_corners)
+  grid_extent = min(inner_width * 0.38 / max_grid_x,
+                    inner_height * 0.38 / max_grid_y)
+  grid_color = (64, 64, 64)
+  x_axis_color = (255, 0, 0)
+  y_axis_color = (0, 255, 0)
+  grid_levels = (-1, -0.5, 0, 0.5, 1)
+
+  def grid_pixel(x, z):
+    camera_x = cos_yaw * x - sin_yaw * z
+    camera_depth = sin_yaw * x + cos_yaw * z
+    camera_y = -sin_pitch * camera_depth
+    return (int(round(center_x + camera_x * grid_extent)),
+            int(round(center_y + camera_y * grid_extent)))
+
+  for level in grid_levels:
+    depth_axis_color = y_axis_color if level == 0 else grid_color
+    x_axis_line_color = x_axis_color if level == 0 else grid_color
+    cv2.line(img, grid_pixel(level, -1), grid_pixel(level, 1),
+             depth_axis_color, 1, cv2.LINE_AA)
+    cv2.line(img, grid_pixel(-1, level), grid_pixel(1, level),
+             x_axis_line_color, 1, cv2.LINE_AA)
+
+  line_thickness = max(1, int(round(min(width, height) / 480)))
+  for start, end in _POSE_CONNECTIONS:
+    if start not in pixels or end not in pixels:
+      continue
+    confidence = (confidences[start] + confidences[end]) / 2
+    color = (int(round(255 * (1 - confidence))), int(round(255 * confidence)), 0)
+    cv2.line(img, pixels[start], pixels[end], color, line_thickness, cv2.LINE_AA)
+
+  radius = max(1, int(round(min(width, height) / 320)))
+  for index, pixel in pixels.items():
+    confidence = confidences[index]
+    color = (int(round(255 * (1 - confidence))), int(round(255 * confidence)), 0)
+    cv2.circle(img, pixel, radius, color, -1, cv2.LINE_AA)
+
+
 def calculate_torso_basis(world):
     """Return the shoulder-oriented torso basis, or None for invalid geometry."""
     points = [(world[i].x, world[i].y, world[i].z) for i in (11, 12, 23, 24)]
@@ -285,6 +260,39 @@ def calculate_torso_basis(world):
          y[2] * z[0] - y[0] * z[2],
          y[0] * z[1] - y[1] * z[0])
     return x, y, z
+
+
+def calculate_spine_rotations(world):
+    """Return spine yaw, pitch, roll and torso basis relative to the pelvis."""
+    unavailable = (None, None, None, None)
+    try:
+        torso_basis = calculate_torso_basis(world)
+        if torso_basis is None:
+            return unavailable
+
+        left_hip, right_hip = world[23], world[24]
+        hip_axis = np.array([left_hip.x - right_hip.x,
+                             left_hip.y - right_hip.y,
+                             left_hip.z - right_hip.z])
+        world_up = np.array([0.0, 1.0, 0.0])
+        pelvis_x = _unit_vector(hip_axis - np.dot(hip_axis, world_up) * world_up)
+        if pelvis_x is None:
+            return unavailable
+        pelvis_z = _unit_vector(np.cross(pelvis_x, world_up))
+        if pelvis_z is None:
+            return unavailable
+        pelvis_x = _unit_vector(np.cross(world_up, pelvis_z))
+        if pelvis_x is None:
+            return unavailable
+
+        pelvis_rotation = np.column_stack((pelvis_x, world_up, pelvis_z))
+        torso_rotation = np.column_stack(torso_basis)
+        angles = _rotation_to_euler_zxy(pelvis_rotation.T @ torso_rotation)
+        if angles is None:
+            return unavailable
+        return (*angles, torso_basis)
+    except (AttributeError, IndexError, TypeError, ValueError, np.linalg.LinAlgError):
+        return unavailable
 
 
 def calculate_spine_twist(world):
@@ -323,6 +331,7 @@ def calculate_spine_twist(world):
     axis = unit(sub(shoulder_mid, hip_mid))
     if axis is None:
         return None
+
     def projected_unit(v):
         along = dot(v, axis)
         return unit(tuple(x - along * a for x, a in zip(v, axis)))
@@ -392,14 +401,7 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
   # Define specific landmarks and connections for shoulders, arms, and hands
   # 11: L shoulder, 12: R shoulder, 13: L elbow, 14: R elbow, 15: L wrist, 16: R wrist
   # 17/18: pinkies, 19/20: index fingers, 21/22: thumbs
-  landmarks = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
-  connections = [
-      (11, 12),  # Shoulders
-      (11, 13), (13, 15),  # Left arm
-      (12, 14), (14, 16),  # Right arm
-      (15, 17), (15, 19), (15, 21),  # Left hand
-      (16, 18), (16, 20), (16, 22)   # Right hand
-  ]
+  landmarks = [11, 12, 13, 14, 15, 16]
 
   rotation_labels = []
   for i in range(len(pose_landmarks_list)):
@@ -408,6 +410,7 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
     pose_prefix = f'POSE {i + 1} | ' if len(pose_landmarks_list) > 1 else ''
 
     height, width, _ = annotated_image.shape
+    draw_world_skeleton(annotated_image, pose_world_landmarks)
 
     # Draw specific landmarks
     for idx in landmarks:
@@ -415,14 +418,6 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
       x_pixel = int(landmark.x * width)
       y_pixel = int(landmark.y * height)
       cv2.circle(annotated_image, (x_pixel, y_pixel), 3, (255, 255, 0), -1)
-
-    # Draw specific connections
-    for start_idx, end_idx in connections:
-      start_lm = pose_landmarks[start_idx]
-      end_lm = pose_landmarks[end_idx]
-      start_point = (int(start_lm.x * width), int(start_lm.y * height))
-      end_point = (int(end_lm.x * width), int(end_lm.y * height))
-      cv2.line(annotated_image, start_point, end_point, (255, 255, 0), 1)
 
     # Calculate and draw yaw/pitch at joints
     rotations = get_pose_rotations(pose_world_landmarks)
@@ -436,10 +431,10 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
 
     for start_idx, end_idx, label, yaw, pitch, roll, basis in results:
       lm_start = pose_landmarks[start_idx]
-      
+
       # Bone confidence as average visibility of both landmarks
       confidence = (pose_world_landmarks[start_idx].visibility + pose_world_landmarks[end_idx].visibility) / 2.0
-      
+
       x_pixel = int(lm_start.x * width)
       y_pixel = int(lm_start.y * height)
 
@@ -455,24 +450,29 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
 
       rotation_labels.append(f'{pose_prefix}{label} ({confidence:.2f}) {angle_text}')
 
-    spine_twist = calculate_spine_twist(pose_world_landmarks)
+    spine_yaw, spine_pitch, spine_roll, spine_basis = calculate_spine_rotations(
+        pose_world_landmarks)
     spine_visibility = min(pose_world_landmarks[idx].visibility for idx in (11, 12, 23, 24))
-    if spine_twist is not None and spine_visibility >= 0.5:
+    if spine_visibility >= 0.5:
       shoulder_mid = (int((pose_landmarks[11].x + pose_landmarks[12].x) * width / 2),
                       int((pose_landmarks[11].y + pose_landmarks[12].y) * height / 2))
       hip_mid = (int((pose_landmarks[23].x + pose_landmarks[24].x) * width / 2),
                  int((pose_landmarks[23].y + pose_landmarks[24].y) * height / 2))
-      torso_basis = calculate_torso_basis(pose_world_landmarks)
-      if torso_basis is not None:
-        draw_bone(annotated_image, hip_mid, shoulder_mid, torso_basis)
+      if spine_basis is not None:
+        draw_bone(annotated_image, hip_mid, shoulder_mid, spine_basis)
+      if all(angle is not None and math.isfinite(angle)
+             for angle in (spine_yaw, spine_pitch, spine_roll)):
+        spine_text = f'Y:{spine_yaw:.1f} P:{spine_pitch:.1f} R:{spine_roll:.1f}'
+      else:
+        spine_text = 'Y:-- P:-- R:--'
       rotation_labels.append(
-          f'{pose_prefix}TORSO TWIST ({spine_visibility:.2f}): {spine_twist:.1f}')
+          f'{pose_prefix}SPINE ({spine_visibility:.2f}) {spine_text}')
 
   if rotation_labels:
     margin = max(4, int(min(width, height) * 0.02))
     available_height = max(1, height - 2 * margin)
     line_spacing = min(30, available_height / len(rotation_labels))
-    font_scale = min(0.6, max(0.1, line_spacing / 36))
+    font_scale = max(0.6, line_spacing / 36)
     available_width = max(1, width - 2 * margin)
     longest_label = max(len(label) for label in rotation_labels)
     font_scale = max(0.1, min(font_scale, available_width / (longest_label * 12)))
@@ -480,219 +480,8 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
     for index, label in enumerate(rotation_labels):
       position = (margin, margin + int((index + 1) * line_spacing))
       cv2.putText(annotated_image, label, position, cv2.FONT_HERSHEY_SIMPLEX,
-                  font_scale, (0, 0, 0), thickness + 2, cv2.LINE_AA)
+                  font_scale, (0, 0, 0), thickness + 4, cv2.LINE_AA)
       cv2.putText(annotated_image, label, position, cv2.FONT_HERSHEY_SIMPLEX,
                   font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
 
   return annotated_image
-
-
-def run(model: str,
-        video_source: str,
-        delegate: python.BaseOptions.Delegate = python.BaseOptions.Delegate.CPU
-        ) -> None:
-  """Detects the pose landmarks in a video file or webcam.
-
-  Args:
-    model: Path of the pose landmarker model bundle.
-    video_source: Path of the video file or camera index as string.
-    delegate: The hardware to run the model on.
-  """
-  # STEP 2: Create an PoseLandmarker object.
-  base_options = python.BaseOptions(model_asset_path=model, delegate=delegate)
-  options = vision.PoseLandmarkerOptions(
-      base_options=base_options,
-      running_mode=vision.RunningMode.VIDEO,
-      output_segmentation_masks=True)
-  
-  try:
-    detector = vision.PoseLandmarker.create_from_options(options)
-  except Exception as e:
-    if delegate == python.BaseOptions.Delegate.GPU:
-      print(f"Error: GPU delegate not supported or failed to initialize. Falling back to CPU. ({e})")
-      base_options = python.BaseOptions(model_asset_path=model, delegate=python.BaseOptions.Delegate.CPU)
-      options = vision.PoseLandmarkerOptions(
-          base_options=base_options,
-          running_mode=vision.RunningMode.VIDEO,
-          output_segmentation_masks=True)
-      detector = vision.PoseLandmarker.create_from_options(options)
-    else:
-      raise e
-
-  # STEP 3: Load the input video.
-  # Try to convert video_source to int for webcam
-  try:
-    cap_source = int(video_source)
-  except ValueError:
-    cap_source = video_source
-
-  cap = cv2.VideoCapture(cap_source)
-  if not cap.isOpened():
-    print(f"Error: Could not open video source {video_source}")
-    detector.close()
-    return
-
-  print("Starting video analysis. Press 'q' to quit.")
-
-  if isinstance(cap_source, int):
-    csv_path = 'pose_data.csv'
-  else:
-    video_path = Path(video_source)
-    csv_path = video_path.with_name(f'{video_path.stem}_data.csv')
-  csv_file = open(csv_path, mode='w', newline='')
-  csv_writer = csv.writer(csv_file)
-  
-  # Create CSV header: frame, timestamp, then world x, y, z, visibility for specific landmarks (11-20)
-  # Also include rotations for shoulders and elbows
-  header = ['frame', 'timestamp']
-  recorded_landmarks = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
-  for i in recorded_landmarks:
-      header.extend([f'x{i}', f'y{i}', f'z{i}', f'v{i}'])
-  
-  for joint in ['l_sh', 'l_el', 'r_sh', 'r_el']:
-      header.extend([f'{joint}_yaw', f'{joint}_pitch', f'{joint}_roll'])
-  header.append('spine_twist')
-  
-  csv_writer.writerow(header)
-
-  frame_count = 0
-  last_timestamp_ms = -1
-  preview = None
-  while cap.isOpened():
-    success, frame = cap.read()
-    if not success:
-      break
-    
-    frame_count += 1
-
-    # Convert the BGR image to RGB
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-
-    # Keep video timestamps in the video's timebase; cameras use a monotonic clock.
-    if isinstance(cap_source, int):
-        timestamp_ms = time.monotonic_ns() // 1_000_000
-    else:
-        position_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-        timestamp_ms = int(position_ms) if math.isfinite(position_ms) else last_timestamp_ms + 1
-    timestamp_ms = max(timestamp_ms, last_timestamp_ms + 1)
-    last_timestamp_ms = timestamp_ms
-
-    # STEP 4: Detect pose landmarks from the input image.
-    detection_result = detector.detect_for_video(mp_image, timestamp_ms)
-
-    # Check quality
-    low_visibility = False
-    if detection_result.pose_world_landmarks:
-        for landmarks_res in detection_result.pose_world_landmarks:
-            # Only account for arm and shoulder bones (11, 12, 13, 14, 15, 16)
-            # We skip hand landmarks for visibility check to avoid over-sensitivity
-            visibility_check_landmarks = [landmarks_res[idx] for idx in [11, 12, 13, 14, 15, 16]]
-            low_vis_count = sum(1 for lm in visibility_check_landmarks if lm.visibility < 0.5)
-            if low_vis_count >= 2:
-                low_visibility = True
-            
-            if not low_visibility:
-                # Record data
-                row = [frame_count, timestamp_ms]
-                for idx in recorded_landmarks:
-                    lm = landmarks_res[idx]
-                    row.extend([lm.x, lm.y, lm.z, lm.visibility])
-                
-                # Add rotations to CSV (Yaw, Pitch, Roll) for the 4 key joints
-                # get_pose_rotations returns (yaw, pitch, roll, basis)
-                rotations = get_pose_rotations(landmarks_res)
-                for joint in ['l_sh', 'l_el', 'r_sh', 'r_el']:
-                    y, p, r, _ = rotations[joint]
-                    row.extend([y, p, r])
-                spine_twist = calculate_spine_twist(landmarks_res)
-                if min(landmarks_res[idx].visibility for idx in (11, 12, 23, 24)) < 0.5:
-                    spine_twist = None
-                row.append(spine_twist)
-                
-                csv_writer.writerow(row)
-    else:
-        # No pose detected is also a form of low visibility/quality
-        low_visibility = True
-
-    # STEP 5: Process the detection result. Visualize it.
-    annotated_image = draw_landmarks_on_image(rgb_frame, detection_result, low_visibility)
-
-    # Create one resizable preview for both video files and camera streams.
-    if preview is None:
-      preview = VideoPreview(annotated_image.shape[1], annotated_image.shape[0])
-    if not preview.show(annotated_image):
-      break
-
-  csv_file.close()
-  cap.release()
-  if preview is not None:
-    preview.close()
-  detector.close()
-
-
-def select_file() -> tuple[Optional[str], str]:
-  """Shows a dialog to select a video file or use webcam and hardware delegate."""
-  layout = [
-      [sg.Text('Select a video file or use webcam for analysis')],
-      [sg.Input(key='-FILE-'), sg.FileBrowse(file_types=(("Video Files", "*.mp4 *.avi *.mov *.mkv"), ("All Files", "*.*")))],
-      [sg.Text('Hardware:')],
-      [sg.Radio('CPU', "DELEGATE", default=True, key='-CPU-'), 
-       sg.Radio('GPU', "DELEGATE", key='-GPU-')],
-      [sg.Button('Use Video', key='-VIDEO-'), sg.Button('Use Webcam', key='-CAM-'), sg.Button('Close')]
-  ]
-
-  window = sg.Window('Pose Landmarker Setup', layout)
-  event, values = window.read()
-  window.close()
-
-  delegate = 'gpu' if values.get('-GPU-') else 'cpu'
-
-  if event == '-VIDEO-':
-    return values['-FILE-'], delegate
-  if event == '-CAM-':
-    return '0', delegate  # Camera index 0
-  return None, delegate
-
-
-def main(argv: Optional[Sequence[str]] = None) -> None:
-  parser = argparse.ArgumentParser(
-      description=__doc__,
-      formatter_class=argparse.RawDescriptionHelpFormatter)
-  parser.add_argument(
-      '--model',
-      help='Path of the pose landmarker model. Downloaded from Hugging Face if '
-      'omitted.',
-      default=None)
-  parser.add_argument(
-      '--video',
-      help='Path of the input video file or camera index.',
-      default=None)
-  parser.add_argument(
-      '--delegate',
-      help='Hardware to run the model on.',
-      choices=sorted(DELEGATES),
-      default='cpu')
-  args = parser.parse_args(argv)
-
-  model_path = args.model or hf_hub_download(
-      repo_id=MODEL_REPO, filename=MODEL_FILENAME)
-  video_source = args.video
-  delegate_str = args.delegate
-
-  if video_source is None:
-    video_source, gui_delegate = select_file()
-    # Use GUI delegate only if not provided via CLI (CLI default is 'cpu')
-    # However, since argparse default is 'cpu', we need to check if it was explicitly passed.
-    # To keep it simple, if video_source was not provided (triggering GUI), we use GUI delegate.
-    delegate_str = gui_delegate
-
-  if video_source is None:
-    print('No video source selected. Exiting.')
-    return
-
-  run(model_path, video_source, DELEGATES[delegate_str])
-
-
-if __name__ == '__main__':
-  main()
