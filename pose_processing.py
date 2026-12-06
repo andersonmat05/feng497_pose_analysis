@@ -181,8 +181,8 @@ def draw_world_skeleton(img, world_landmarks):
     camera_y = cos_pitch * y - sin_pitch * camera_depth
     projected[index] = (camera_x, camera_y)
 
-  inset_width = max(1, int(width * 0.28))
-  inset_height = max(1, int(height * 0.42))
+  inset_width = max(1, int(width * 0.4))
+  inset_height = max(1, int(height * 0.6))
   margin = max(2, int(min(width, height) * 0.02))
   inner_width = max(1, inset_width - 2 * margin)
   inner_height = max(1, inset_height - 2 * margin)
@@ -200,12 +200,13 @@ def draw_world_skeleton(img, world_landmarks):
                   for x in (-1, 1) for z in (-1, 1)]
   max_grid_x = max(abs(point[0]) for point in grid_corners)
   max_grid_y = max(abs(point[1]) for point in grid_corners)
-  grid_extent = min(inner_width * 0.38 / max_grid_x,
-                    inner_height * 0.38 / max_grid_y)
+  grid_extent = min(inner_width * 0.45 / max_grid_x,
+                    inner_height * 0.45 / max_grid_y)
   grid_color = (64, 64, 64)
   x_axis_color = (255, 0, 0)
   y_axis_color = (0, 255, 0)
   grid_levels = (-1, -0.5, 0, 0.5, 1)
+  line_thickness = max(1, int(round(min(width, height) / 480)))
 
   def grid_pixel(x, z):
     camera_x = cos_yaw * x - sin_yaw * z
@@ -218,11 +219,10 @@ def draw_world_skeleton(img, world_landmarks):
     depth_axis_color = y_axis_color if level == 0 else grid_color
     x_axis_line_color = x_axis_color if level == 0 else grid_color
     cv2.line(img, grid_pixel(level, -1), grid_pixel(level, 1),
-             depth_axis_color, 1, cv2.LINE_AA)
+             depth_axis_color, line_thickness, cv2.LINE_AA)
     cv2.line(img, grid_pixel(-1, level), grid_pixel(1, level),
-             x_axis_line_color, 1, cv2.LINE_AA)
+             x_axis_line_color, line_thickness, cv2.LINE_AA)
 
-  line_thickness = max(1, int(round(min(width, height) / 480)))
   for start, end in _POSE_CONNECTIONS:
     if start not in pixels or end not in pixels:
       continue
@@ -390,13 +390,14 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
   height, width, _ = annotated_image.shape
 
   font = cv2.FONT_HERSHEY_SIMPLEX
-  font_scale = 1
-  thickness = 2
+  resolution_scale = max(0.1, min(width, height) / 480)
+  font_scale = 0.8 * resolution_scale
+  thickness = max(1, int(round(2 * resolution_scale)))
   if low_visibility:
     text = "Low Visibility"
     text_size = cv2.getTextSize(text, font, font_scale, thickness)[0]
     text_x = (width - text_size[0]) // 2
-    cv2.putText(annotated_image, text, (text_x, 50), font, font_scale,
+    cv2.putText(annotated_image, text, (text_x, int(50 * resolution_scale)), font, font_scale,
                 (255, 0, 0), thickness, cv2.LINE_AA)
 
   # Define specific landmarks and connections for shoulders, arms, and hands
@@ -476,28 +477,33 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
   if rotation_labels:
     margin = max(4, int(min(width, height) * 0.02))
     available_height = max(1, height - 2 * margin)
-    line_spacing = min(30, available_height / len(rotation_labels))
-    font_scale = max(0.6, line_spacing / 36)
+    line_spacing = min(15 * resolution_scale, available_height / len(rotation_labels))
     available_width = max(1, width - 2 * margin)
     longest_label = max(len(label) for label in rotation_labels)
-    font_scale = max(0.1, min(font_scale, available_width / (longest_label * 12)))
-    thickness = 2 if font_scale >= 0.45 else 1
+    font_scale = min(0.8 * resolution_scale, line_spacing / 36,
+                     available_width / (longest_label * 12))
+    thickness = max(1, int(round(2 * resolution_scale)))
+    outline_thickness = thickness + max(2, int(round(4 * resolution_scale)))
     for index, label in enumerate(rotation_labels):
       position = (margin, margin + int((index + 1) * line_spacing))
-      cv2.putText(annotated_image, label, position, cv2.FONT_HERSHEY_SIMPLEX,
-                  font_scale, (0, 0, 0), thickness + 4, cv2.LINE_AA)
-      cv2.putText(annotated_image, label, position, cv2.FONT_HERSHEY_SIMPLEX,
-                  font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+      shadow_position = (position[0], position[1] + max(1, int(round(1 * resolution_scale))))
+      cv2.putText(annotated_image, label, shadow_position, cv2.FONT_HERSHEY_SCRIPT_SIMPLEX,
+                  font_scale, (0, 0, 0), outline_thickness, cv2.LINE_AA)
+      cv2.putText(annotated_image, label, position, cv2.FONT_HERSHEY_SCRIPT_SIMPLEX,
+                  font_scale, (255, 255, 0), thickness, cv2.LINE_AA)
 
-  status_text_y = 90
+  status_text_y = int(90 * resolution_scale)
   for name in pose_names or ():
     if not name:
       continue
     name = str(name)
-    text_size = cv2.getTextSize(name, font, font_scale, thickness)[0]
+    name_font_scale = min(0.8 * resolution_scale,
+                          max(0.1, width / (len(name) * 12)))
+    text_size = cv2.getTextSize(name, font, name_font_scale, thickness)[0]
     text_x = (width - text_size[0]) // 2
-    cv2.putText(annotated_image, name, (text_x, status_text_y), font, font_scale,
+    cv2.putText(annotated_image, name, (text_x, status_text_y), font, name_font_scale,
                 (0, 255, 255), thickness, cv2.LINE_AA)
-    status_text_y += max(40, text_size[1] + 10)
+    status_text_y += max(int(40 * resolution_scale),
+                         text_size[1] + int(10 * resolution_scale))
 
   return annotated_image

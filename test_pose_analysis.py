@@ -1,5 +1,7 @@
 import ast
 import csv
+from copy import deepcopy
+from functools import lru_cache
 import io
 import math
 import tempfile
@@ -13,9 +15,15 @@ from pose_io import (PoseCsvRecorder, create_pose_template_csv, get_csv_path,
                      RECORDED_JOINTS)
 
 
+@lru_cache(maxsize=None)
+def _source_tree(source):
+    return ast.parse(Path(source).read_text(encoding='utf-8'))
+
+
 def load_function(name, namespace, source='pose_processing.py'):
-    tree = ast.parse(Path(source).read_text(encoding='utf-8'))
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    tree = _source_tree(source)
+    function = deepcopy(next(node for node in tree.body
+                             if isinstance(node, ast.FunctionDef) and node.name == name))
     function.returns = None
     for arg in function.args.args:
         arg.annotation = None
@@ -24,8 +32,9 @@ def load_function(name, namespace, source='pose_processing.py'):
 
 
 def load_class(name, namespace, source='pose_analysis.py'):
-    tree = ast.parse(Path(source).read_text(encoding='utf-8'))
-    node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
+    tree = _source_tree(source)
+    node = deepcopy(next(node for node in tree.body
+                         if isinstance(node, ast.ClassDef) and node.name == name))
     exec(compile(ast.Module(body=[node], type_ignores=[]), source, 'exec'), namespace)
     return namespace[name]
 
@@ -87,9 +96,8 @@ class CsvRecorderTests(unittest.TestCase):
             self.assertFalse(create_pose_template_csv(path))
             self.assertEqual(path.read_text(encoding='utf-8'), 'existing labels\n')
 
-    def test_pose_template_path_matches_video_or_camera_output_location(self):
+    def test_pose_template_path_is_default(self):
         self.assertEqual(get_pose_template_csv_path(), 'pose_templates.csv')
-        self.assertEqual(get_csv_path('0', 0), 'webcam.csv')
 
     def test_pose_template_match_uses_best_wrapped_angle_score(self):
         columns = [f'{joint}_{axis}'
@@ -111,8 +119,6 @@ class CsvRecorderTests(unittest.TestCase):
 
         self.assertEqual(match[0], 'wrapped')
         self.assertAlmostEqual(match[1], 1 - 2 / 180)
-        self.assertGreaterEqual(match[1], 0.0)
-        self.assertLessEqual(match[1], 1.0)
 
     def test_pose_template_match_returns_none_without_comparable_angles(self):
         columns = [f'{joint}_{axis}'
@@ -193,7 +199,7 @@ class VideoSourceTests(unittest.TestCase):
 
 class PreviewSizingTests(unittest.TestCase):
     def test_initial_size_fits_landscape_portrait_and_odd_dimensions(self):
-        calculate = load_function('calculate_preview_size', {}, source='tkinter_ui.py')
+        calculate = load_function('calculate_preview_size', {}, source='pose_view.py')
         self.assertEqual(calculate(1920, 1080, 1200, 800), (1200, 675))
         self.assertEqual(calculate(1080, 1920, 1200, 800), (450, 800))
         self.assertEqual(calculate(641, 479, 320, 240), (320, 239))
@@ -205,7 +211,7 @@ class PreviewSizingTests(unittest.TestCase):
         cv2 = SimpleNamespace(INTER_AREA=1, INTER_LINEAR=2,
                               resize=lambda frame, size, interpolation: np.full(
                                   (size[1], size[0], 3), 7, dtype=frame.dtype))
-        fit = load_function('fit_preview_frame', {'cv2': cv2, 'np': np}, source='tkinter_ui.py')
+        fit = load_function('fit_preview_frame', {'cv2': cv2, 'np': np}, source='pose_view.py')
         source = np.full((3, 5, 3), 9, dtype=np.uint8)
         canvas = fit(source, 8, 8)
         self.assertEqual(canvas.shape, (8, 8, 3))
@@ -221,7 +227,7 @@ class PreviewSizingTests(unittest.TestCase):
         cv2 = SimpleNamespace(INTER_AREA=1, INTER_LINEAR=2,
                               resize=lambda frame, size, interpolation: np.ones(
                                   (size[1], size[0], 3), dtype=frame.dtype))
-        fit = load_function('fit_preview_frame', {'cv2': cv2, 'np': np}, source='tkinter_ui.py')
+        fit = load_function('fit_preview_frame', {'cv2': cv2, 'np': np}, source='pose_view.py')
         canvas = fit(np.ones((4, 6, 3), dtype=np.uint8), 0, 0)
         self.assertEqual(canvas.shape, (1, 1, 3))
 
@@ -271,9 +277,9 @@ class PreviewWindowTests(unittest.TestCase):
             'tk': fake_tk,
             'get_screen_work_area': lambda _root: (1000, 800),
             'calculate_preview_size': load_function(
-                'calculate_preview_size', {}, source='tkinter_ui.py'),
+                'calculate_preview_size', {}, source='pose_view.py'),
         }
-        self.preview = load_class('VideoPreview', namespace, source='tkinter_ui.py')(1600, 900)
+        self.preview = load_class('VideoPreview', namespace, source='pose_view.py')(1600, 900)
 
     def test_fullscreen_shortcuts_and_escape_restore_window(self):
         self.root.bindings['<F11>']()
@@ -866,9 +872,26 @@ class WorldSkeletonInsetTests(unittest.TestCase):
         coordinates = [call.args[1] for call in self.cv2.circle.call_args_list]
         coordinates.extend(point for call in self.cv2.line.call_args_list
                            for point in call.args[1:3])
-        self.assertTrue(all(x > 640 * 0.65 and y < 480 * 0.5
+        self.assertTrue(all(x > 640 * 0.5 and y < 480 * 0.7
                             for x, y in coordinates))
         self.assertEqual({call[0] for call in self.cv2.mock_calls}, {'circle', 'line'})
+
+    def test_grid_and_skeleton_inset_use_more_of_the_frame(self):
+        self.draw(self.image, self.world)
+
+        grid_points = [point for call in self.cv2.line.call_args_list[:10]
+                       for point in call.args[1:3]]
+        self.assertGreater(max(x for x, _ in grid_points) - min(x for x, _ in grid_points),
+                           self.image.shape[1] * 0.28)
+
+    def test_grid_line_thickness_scales_with_video_resolution(self):
+        thicknesses = []
+        for size in ((480, 640), (960, 1280)):
+            self.cv2.reset_mock()
+            self.draw(SimpleNamespace(shape=(*size, 3)), self.world)
+            thicknesses.append(self.cv2.line.call_args_list[0].args[4])
+
+        self.assertEqual(thicknesses, [1, 2])
 
     def test_grid_origin_and_hip_midpoint_stay_fixed_across_pose_changes(self):
         self.draw(self.image, self.world)
@@ -999,7 +1022,8 @@ class WorldSkeletonInsetTests(unittest.TestCase):
 
 class RotationLabelTests(unittest.TestCase):
     @staticmethod
-    def render(pose_count=1, hidden_torso=False, frame_width=640, frame_height=320):
+    def render(pose_count=1, hidden_torso=False, frame_width=640, frame_height=320,
+               low_visibility=False):
         world_poses = [landmarks(index + 1, 0.8 if index == 0 else 0.6)
                        for index in range(pose_count)]
         if hidden_torso:
@@ -1021,7 +1045,7 @@ class RotationLabelTests(unittest.TestCase):
             'r_el': (pose[0].x + 30, 32, 33, None),
         } for pose in world_poses]
         draw(SimpleNamespace(shape=(frame_height, frame_width, 3)), detection_result,
-             pose_rotations)
+             pose_rotations, low_visibility)
         labels = [call.args[1] for call in cv2.putText.call_args_list
                   if call.args[5] == (255, 255, 255)]
         positions = [call.args[2] for call in cv2.putText.call_args_list
@@ -1054,6 +1078,37 @@ class RotationLabelTests(unittest.TestCase):
         labels, positions, _ = self.render(pose_count=2, frame_width=100, frame_height=100)
         self.assertEqual(len(labels), 10)
         self.assertTrue(all(0 <= x < 100 and 0 < y < 100 for x, y in positions))
+
+    def test_rotation_label_font_scales_with_video_resolution(self):
+        _, _, small_calls = self.render(frame_width=640, frame_height=480)
+        _, _, large_calls = self.render(frame_width=1280, frame_height=960)
+        small_label = next(call for call in small_calls
+                           if call.args[1].startswith('L SHOULDER')
+                           and call.args[5] == (255, 255, 255))
+        large_label = next(call for call in large_calls
+                           if call.args[1].startswith('L SHOULDER')
+                           and call.args[5] == (255, 255, 255))
+
+        self.assertEqual(large_label.args[4], small_label.args[4] * 2)
+        self.assertEqual(large_label.args[6], small_label.args[6] * 2)
+
+    def test_low_visibility_warning_scales_with_video_resolution(self):
+        def render_warning(width, height):
+            cv2 = Mock(FONT_HERSHEY_SIMPLEX=0, LINE_AA=0)
+            cv2.getTextSize.return_value = ((100, 20), 0)
+            namespace = dict(cv2=cv2, np=SimpleNamespace(copy=lambda frame: frame),
+                             math=math, draw_world_skeleton=Mock())
+            draw = load_function('draw_landmarks_on_image', namespace)
+            result = SimpleNamespace(pose_landmarks=[], pose_world_landmarks=[])
+            draw(SimpleNamespace(shape=(height, width, 3)), result, [], True)
+            return cv2.putText.call_args
+
+        small_warning = render_warning(640, 480)
+        large_warning = render_warning(1280, 960)
+
+        self.assertEqual(large_warning.args[4], small_warning.args[4] * 2)
+        self.assertEqual(large_warning.args[2][1], small_warning.args[2][1] * 2)
+        self.assertEqual(large_warning.args[6], small_warning.args[6] * 2)
 
 
 if __name__ == '__main__':

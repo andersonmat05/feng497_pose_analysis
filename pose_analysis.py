@@ -12,7 +12,7 @@ from mediapipe.tasks.python import vision
 from pose_io import (RECORDED_JOINTS, PoseCsvRecorder, create_pose_template_csv,
                      get_csv_path, get_pose_template_csv_path, load_pose_templates)
 from pose_processing import calculate_spine_rotations, draw_landmarks_on_image, get_pose_rotations
-from tkinter_ui import VideoPreview
+from pose_view import VideoPreview
 
 MODEL_REPO = 'litert-community/MediaPipe-PoseLandmarker-Heavy'
 MODEL_FILENAME = 'pose_landmarker_heavy.task'
@@ -20,11 +20,11 @@ MODEL_FILENAME = 'pose_landmarker_heavy.task'
 
 def match_pose_template(rotations, spine_rotations, templates):
   """Return the best (pose_id, similarity) using wrapped angle distance."""
-  def finite_angle(value):
-    if value is None:
+  def finite_angle(angle_value):
+    if angle_value is None:
       return None
     try:
-      angle = float(value)
+      angle = float(angle_value)
     except (TypeError, ValueError):
       return None
     return angle if math.isfinite(angle) else None
