@@ -34,6 +34,10 @@ Angles are degrees from the decomposition `R = Rz(yaw) @ Rx(pitch) @ Ry(roll)` (
 
 A torso or bone with invalid or degenerate geometry has unavailable angles. The image overlay displays `--` and omits that bone box. CSV angle fields are blank for unavailable values; this avoids recording fabricated zero rotations.
 
-## CSV landmarks
+## CSV output
 
-The CSV records world coordinates and visibility for pose landmarks 11 through 24, including shoulders, arms, hand points, thumbs, and hips. These landmarks provide the inputs for the arm and spine rotations. Rotation columns are the four shoulder/elbow angle triplets, followed by `spine_yaw`, `spine_pitch`, and `spine_roll`.
+The detection-result CSV records `frame` and `timestamp`, followed by the four shoulder/elbow rotation triplets and `spine_yaw`, `spine_pitch`, and `spine_roll`. Video output is saved beside the source as `<stem>_data.csv`; webcam output is saved as `webcam.csv`.
+
+A separate pose-label template uses `pose_id` and `name` in place of `frame` and `timestamp`, followed by the same rotation columns. `pose_analysis.py` reads `pose_templates.csv` once at startup; if it does not exist, a header-only file is created for manual labels.
+
+For each visible detected pose, the closest template is selected using the mean absolute wrapped difference across matching finite rotation values. Similarity is `1 - mean(angle_difference / 180)`, where wrapped differences are in the `0` to `180` degree range, so scores are floats from `0.0` to `1.0`. The best template ID and score are shown with the pose annotations; unavailable angles are omitted from that comparison.

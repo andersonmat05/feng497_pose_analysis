@@ -9,12 +9,51 @@ from huggingface_hub import hf_hub_download
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
-from csv_recording import PoseCsvRecorder, get_csv_path
+from pose_io import (RECORDED_JOINTS, PoseCsvRecorder, create_pose_template_csv,
+                     get_csv_path, get_pose_template_csv_path, load_pose_templates)
 from pose_processing import calculate_spine_rotations, draw_landmarks_on_image, get_pose_rotations
 from tkinter_ui import VideoPreview
 
 MODEL_REPO = 'litert-community/MediaPipe-PoseLandmarker-Heavy'
 MODEL_FILENAME = 'pose_landmarker_heavy.task'
+
+
+def match_pose_template(rotations, spine_rotations, templates):
+  """Return the best (pose_id, similarity) using wrapped angle distance."""
+  def finite_angle(value):
+    if value is None:
+      return None
+    try:
+      angle = float(value)
+    except (TypeError, ValueError):
+      return None
+    return angle if math.isfinite(angle) else None
+
+  current_rotations = {}
+  for joint in RECORDED_JOINTS:
+    joint_rotations = rotations.get(joint, ())
+    for index, axis in enumerate(('yaw', 'pitch', 'roll')):
+      value = joint_rotations[index] if len(joint_rotations) > index else None
+      current_rotations[f'{joint}_{axis}'] = finite_angle(value)
+  for index, axis in enumerate(('yaw', 'pitch', 'roll')):
+    value = spine_rotations[index] if len(spine_rotations) > index else None
+    current_rotations[f'spine_{axis}'] = finite_angle(value)
+
+  best_match = None
+  for template in templates:
+    differences = []
+    for column, current_angle in current_rotations.items():
+      template_angle = finite_angle(template['rotations'].get(column))
+      if current_angle is None or template_angle is None:
+        continue
+      difference = abs((current_angle - template_angle + 180) % 360 - 180)
+      differences.append(difference / 180)
+    if not differences:
+      continue
+    similarity = 1 - sum(differences) / len(differences)
+    if best_match is None or similarity > best_match[1]:
+      best_match = (template['pose_id'], similarity)
+  return best_match
 
 DELEGATES = {
     'cpu': python.BaseOptions.Delegate.CPU,
@@ -33,6 +72,10 @@ def run(model: str,
     video_source: Path of the video file or camera index as string.
     delegate: The hardware to run the model on.
   """
+  if not video_source:
+    sg.popup_ok('No video source specified. Please select a video file or use webcam.')
+    return
+
   # STEP 2: Create an PoseLandmarker object.
   base_options = python.BaseOptions(model_asset_path=model, delegate=delegate)
   options = vision.PoseLandmarkerOptions(
@@ -64,12 +107,43 @@ def run(model: str,
   cap = cv2.VideoCapture(cap_source)
   if not cap.isOpened():
     print(f"Error: Could not open video source {video_source}")
+    cap.release()
     detector.close()
+    sg.popup_ok(f"Unable to open video source:\n{video_source}\n\n"
+                   "Check that the path is valid and accessible, then retry.")
     return
 
   print("Starting video analysis. Press 'q' to quit.")
 
-  csv_recorder = PoseCsvRecorder(get_csv_path(video_source, cap_source))
+  csv_path = get_csv_path(video_source, cap_source)
+  try:
+    csv_recorder = PoseCsvRecorder(csv_path)
+  except PermissionError:
+    cap.release()
+    detector.close()
+    sg.popup_ok(f"Unable to write output file:\n{csv_path}\n\n"
+                   "Close the file if it is open, then retry.")
+    return
+
+  pose_template_path = get_pose_template_csv_path()
+  try:
+    create_pose_template_csv(pose_template_path)
+  except PermissionError:
+    csv_recorder.close()
+    cap.release()
+    detector.close()
+    sg.popup_ok(f"Unable to create pose-label template:\n{pose_template_path}\n\n"
+                "Check that the folder is writable, then retry.")
+    return
+  try:
+    pose_templates = load_pose_templates(pose_template_path)
+  except (OSError, ValueError) as e:
+    csv_recorder.close()
+    cap.release()
+    detector.close()
+    sg.popup_ok(f"Unable to read pose templates:\n{pose_template_path}\n\n{e}")
+    return
+  pose_template_names = {template['pose_id']: template['name'] for template in pose_templates}
 
   frame_count = 0
   last_timestamp_ms = -1
@@ -99,28 +173,37 @@ def run(model: str,
 
     # Check quality
     low_visibility = False
+    pose_rotations = []
+    pose_matches = []
+    pose_names = []
     if detection_result.pose_world_landmarks:
-        for landmarks_res in detection_result.pose_world_landmarks:
+      for landmarks_res in detection_result.pose_world_landmarks:
+            rotations = get_pose_rotations(landmarks_res)
+            pose_rotations.append(rotations)
+
             # Check torso and arm landmarks, skipping hands to avoid over-sensitivity
             visibility_check_landmarks = [landmarks_res[idx]
                                            for idx in (11, 12, 13, 14, 15, 16, 23, 24)]
             low_vis_count = sum(1 for lm in visibility_check_landmarks if lm.visibility < 0.5)
-            if low_vis_count >= 2:
-                low_visibility = True
-            
-            if not low_visibility:
-                rotations = get_pose_rotations(landmarks_res)
-                spine_rotations = calculate_spine_rotations(landmarks_res)
-                if min(landmarks_res[idx].visibility for idx in (11, 12, 23, 24)) < 0.5:
-                    spine_rotations = (None, None, None, None)
-                csv_recorder.write(frame_count, timestamp_ms, landmarks_res,
-                                   rotations, spine_rotations)
+            pose_low_visibility = low_vis_count >= 2
+            low_visibility = low_visibility or pose_low_visibility
+            spine_rotations = calculate_spine_rotations(landmarks_res)
+            if min(landmarks_res[idx].visibility for idx in (11, 12, 23, 24)) < 0.5:
+                spine_rotations = (None, None, None, None)
+            if not pose_low_visibility:
+                csv_recorder.write(frame_count, timestamp_ms, rotations, spine_rotations)
+                pose_match = match_pose_template(rotations, spine_rotations, pose_templates)
+            else:
+                pose_match = None
+            pose_matches.append(pose_match)
+            pose_names.append(pose_template_names.get(pose_match[0], '') if pose_match else '')
     else:
         # No pose detected is also a form of low visibility/quality
         low_visibility = True
 
     # STEP 5: Process the detection result. Visualize it.
-    annotated_image = draw_landmarks_on_image(rgb_frame, detection_result, low_visibility)
+    annotated_image = draw_landmarks_on_image(rgb_frame, detection_result, pose_rotations,
+                                              low_visibility, pose_matches, pose_names)
 
     # Create one resizable preview for both video files and camera streams.
     if preview is None:

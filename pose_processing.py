@@ -382,21 +382,22 @@ def get_pose_rotations(pose_world_landmarks):
             'r_sh': right_upper, 'r_el': right_lower}
 
 
-def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
+def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_visibility=False,
+                            pose_matches=None, pose_names=None):
   pose_landmarks_list = detection_result.pose_landmarks
   pose_world_landmarks_list = detection_result.pose_world_landmarks
   annotated_image = np.copy(rgb_image)
   height, width, _ = annotated_image.shape
 
+  font = cv2.FONT_HERSHEY_SIMPLEX
+  font_scale = 1
+  thickness = 2
   if low_visibility:
     text = "Low Visibility"
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 1
-    thickness = 2
     text_size = cv2.getTextSize(text, font, font_scale, thickness)[0]
     text_x = (width - text_size[0]) // 2
-    text_y = 50
-    cv2.putText(annotated_image, text, (text_x, text_y), font, font_scale, (255, 0, 0), thickness, cv2.LINE_AA)
+    cv2.putText(annotated_image, text, (text_x, 50), font, font_scale,
+                (255, 0, 0), thickness, cv2.LINE_AA)
 
   # Define specific landmarks and connections for shoulders, arms, and hands
   # 11: L shoulder, 12: R shoulder, 13: L elbow, 14: R elbow, 15: L wrist, 16: R wrist
@@ -419,8 +420,8 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
       y_pixel = int(landmark.y * height)
       cv2.circle(annotated_image, (x_pixel, y_pixel), 3, (255, 255, 0), -1)
 
-    # Calculate and draw yaw/pitch at joints
-    rotations = get_pose_rotations(pose_world_landmarks)
+    # Draw yaw/pitch at joints using rotations calculated by pose analysis
+    rotations = pose_rotations[i]
 
     results = [
         (11, 13, "L SHOULDER", *rotations['l_sh']),
@@ -468,6 +469,10 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
       rotation_labels.append(
           f'{pose_prefix}SPINE ({spine_visibility:.2f}) {spine_text}')
 
+    if pose_matches and i < len(pose_matches) and pose_matches[i] is not None:
+      pose_id, similarity = pose_matches[i]
+      rotation_labels.append(f'{pose_prefix}MATCH ID:{pose_id} SIM:{similarity:.2f}')
+
   if rotation_labels:
     margin = max(4, int(min(width, height) * 0.02))
     available_height = max(1, height - 2 * margin)
@@ -483,5 +488,16 @@ def draw_landmarks_on_image(rgb_image, detection_result, low_visibility=False):
                   font_scale, (0, 0, 0), thickness + 4, cv2.LINE_AA)
       cv2.putText(annotated_image, label, position, cv2.FONT_HERSHEY_SIMPLEX,
                   font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+  status_text_y = 90
+  for name in pose_names or ():
+    if not name:
+      continue
+    name = str(name)
+    text_size = cv2.getTextSize(name, font, font_scale, thickness)[0]
+    text_x = (width - text_size[0]) // 2
+    cv2.putText(annotated_image, name, (text_x, status_text_y), font, font_scale,
+                (0, 255, 255), thickness, cv2.LINE_AA)
+    status_text_y += max(40, text_size[1] + 10)
 
   return annotated_image

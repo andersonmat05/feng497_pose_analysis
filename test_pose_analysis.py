@@ -2,12 +2,15 @@ import ast
 import csv
 import io
 import math
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from csv_recording import PoseCsvRecorder, get_csv_path
+from pose_io import (PoseCsvRecorder, create_pose_template_csv, get_csv_path,
+                     get_pose_template_csv_path, load_pose_templates,
+                     RECORDED_JOINTS)
 
 
 def load_function(name, namespace, source='pose_processing.py'):
@@ -27,6 +30,11 @@ def load_class(name, namespace, source='pose_analysis.py'):
     return namespace[name]
 
 
+MATCH_POSE_TEMPLATE = load_function(
+    'match_pose_template', {'math': math, 'RECORDED_JOINTS': RECORDED_JOINTS},
+    source='pose_analysis.py')
+
+
 def landmarks(x, visibility):
     return [SimpleNamespace(x=x, y=x, z=x, visibility=visibility) for _ in range(33)]
 
@@ -34,6 +42,153 @@ def landmarks(x, visibility):
 class OutputBuffer(io.StringIO):
     def close(self):
         pass
+
+
+class CsvRecorderTests(unittest.TestCase):
+    def test_locked_output_shows_retry_warning_and_releases_resources(self):
+        capture = Mock()
+        capture.isOpened.return_value = True
+        cv2 = Mock(VideoCapture=Mock(return_value=capture))
+        detector = Mock()
+        vision = SimpleNamespace(
+            PoseLandmarkerOptions=Mock(), RunningMode=SimpleNamespace(VIDEO=1),
+            PoseLandmarker=SimpleNamespace(create_from_options=Mock(return_value=detector)))
+        python = SimpleNamespace(BaseOptions=Mock(Delegate=SimpleNamespace(CPU=1, GPU=2)))
+        popup_ok = Mock()
+        output_path = Path('extension_data.csv')
+        namespace = dict(
+            cv2=cv2, vision=vision, python=python,
+            PoseCsvRecorder=Mock(side_effect=PermissionError('file is locked')),
+            get_csv_path=Mock(return_value=output_path),
+            sg=SimpleNamespace(popup_ok=popup_ok))
+        run = load_function('run', namespace, source='pose_analysis.py')
+
+        run('model', 'video')
+
+        popup_message = popup_ok.call_args.args[0]
+        self.assertIn(str(output_path), popup_message)
+        self.assertIn('close', popup_message.lower())
+        self.assertIn('retry', popup_message.lower())
+        capture.release.assert_called_once_with()
+        detector.close.assert_called_once_with()
+
+    def test_pose_template_has_matching_rotation_columns_and_preserves_existing_file(self):
+        expected_rotations = [f'{joint}_{axis}'
+                              for joint in ('l_sh', 'l_el', 'r_sh', 'r_el', 'spine')
+                              for axis in ('yaw', 'pitch', 'roll')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'poses.csv'
+            self.assertTrue(create_pose_template_csv(path))
+            with path.open(newline='') as file:
+                rows = list(csv.reader(file))
+            self.assertEqual(rows, [['pose_id', 'name', *expected_rotations]])
+
+            path.write_text('existing labels\n', encoding='utf-8')
+            self.assertFalse(create_pose_template_csv(path))
+            self.assertEqual(path.read_text(encoding='utf-8'), 'existing labels\n')
+
+    def test_pose_template_path_matches_video_or_camera_output_location(self):
+        self.assertEqual(get_pose_template_csv_path(), 'pose_templates.csv')
+        self.assertEqual(get_csv_path('0', 0), 'webcam.csv')
+
+    def test_pose_template_match_uses_best_wrapped_angle_score(self):
+        columns = [f'{joint}_{axis}'
+                   for joint in ('l_sh', 'l_el', 'r_sh', 'r_el', 'spine')
+                   for axis in ('yaw', 'pitch', 'roll')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'poses.csv'
+            with path.open('w', newline='', encoding='utf-8') as file:
+                writer = csv.writer(file)
+                writer.writerow(['pose_id', 'name', *columns])
+                writer.writerow(['wrapped', 'Near boundary', '-179', *([''] * 14)])
+                writer.writerow(['distant', 'Far away', '90', *([''] * 14)])
+
+            templates = load_pose_templates(path)
+            rotations = {joint: (None, None, None, None)
+                         for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')}
+            rotations['l_sh'] = (179, None, None, None)
+            match = MATCH_POSE_TEMPLATE(rotations, (None, None, None, None), templates)
+
+        self.assertEqual(match[0], 'wrapped')
+        self.assertAlmostEqual(match[1], 1 - 2 / 180)
+        self.assertGreaterEqual(match[1], 0.0)
+        self.assertLessEqual(match[1], 1.0)
+
+    def test_pose_template_match_returns_none_without_comparable_angles(self):
+        columns = [f'{joint}_{axis}'
+                   for joint in ('l_sh', 'l_el', 'r_sh', 'r_el', 'spine')
+                   for axis in ('yaw', 'pitch', 'roll')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'poses.csv'
+            with path.open('w', newline='', encoding='utf-8') as file:
+                writer = csv.writer(file)
+                writer.writerow(['pose_id', 'name', *columns])
+                writer.writerow(['empty', 'No angles', *([''] * len(columns))])
+            templates = load_pose_templates(path)
+
+        rotations = {joint: (None, None, None, None)
+                     for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')}
+        self.assertIsNone(MATCH_POSE_TEMPLATE(rotations, (None, None, None, None), templates))
+
+
+class VideoSourceTests(unittest.TestCase):
+    def test_unopenable_video_shows_popup_and_releases_resources(self):
+        capture = Mock()
+        capture.isOpened.return_value = False
+        detector = Mock()
+        cv2 = Mock(VideoCapture=Mock(return_value=capture))
+        vision = SimpleNamespace(
+            PoseLandmarkerOptions=Mock(), RunningMode=SimpleNamespace(VIDEO=1),
+            PoseLandmarker=SimpleNamespace(create_from_options=Mock(return_value=detector)))
+        python = SimpleNamespace(BaseOptions=Mock(Delegate=SimpleNamespace(CPU=1, GPU=2)))
+        popup_ok = Mock()
+        run = load_function(
+            'run',
+            dict(cv2=cv2, vision=vision, python=python,
+                 sg=SimpleNamespace(popup_ok=popup_ok)),
+            source='pose_analysis.py')
+
+        run('model', 'missing-video.mp4')
+
+        popup_message = popup_ok.call_args.args[0]
+        self.assertIn('missing-video.mp4', popup_message)
+        self.assertIn('open', popup_message.lower())
+        capture.release.assert_called_once_with()
+        detector.close.assert_called_once_with()
+
+    def test_run_without_source_shows_popup_without_opening_capture(self):
+        popup_ok = Mock()
+        cv2 = Mock()
+        python = SimpleNamespace(BaseOptions=Mock(Delegate=SimpleNamespace(CPU=1, GPU=2)))
+        run = load_function(
+            'run',
+            dict(cv2=cv2, python=python, sg=SimpleNamespace(popup_ok=popup_ok)),
+            source='pose_analysis.py')
+
+        run('model', '')
+
+        popup_ok.assert_called_once()
+        self.assertIn('source', popup_ok.call_args.args[0].lower())
+        cv2.VideoCapture.assert_not_called()
+
+    def test_main_exits_without_popup_when_selection_is_cancelled(self):
+        parser = Mock()
+        parser.parse_args.return_value = SimpleNamespace(model='model', video=None, delegate='cpu')
+        popup_ok = Mock()
+        run = Mock()
+        main = load_function(
+            'main',
+            dict(argparse=SimpleNamespace(ArgumentParser=Mock(return_value=parser),
+                                          RawDescriptionHelpFormatter=object),
+                 __doc__='Pose analysis', MODEL_REPO='repo', MODEL_FILENAME='model.task',
+                 hf_hub_download=Mock(), select_file=Mock(return_value=(None, 'cpu')),
+                 DELEGATES={'cpu': 1}, run=run, sg=SimpleNamespace(popup_ok=popup_ok)),
+            source='pose_analysis.py')
+
+        main([])
+
+        popup_ok.assert_not_called()
+        run.assert_not_called()
 
 
 class PreviewSizingTests(unittest.TestCase):
@@ -475,7 +630,7 @@ class TimestampTests(unittest.TestCase):
              video_with_extension.with_name('practice.session.v2_data.csv')),
             (str(video_without_extension), [0, 40, 40, 20, 100], [], [0, 40, 41, 42, 100],
              video_without_extension.with_name('practice session_data.csv')),
-            ('1', [], [100, 100, 99, 102, 102], [100, 101, 102, 103, 104], 'pose_data.csv'),
+            ('1', [], [100, 100, 99, 102, 102], [100, 101, 102, 103, 104], 'webcam.csv'),
         ):
             with self.subTest(source=source):
                 capture = Mock()
@@ -493,8 +648,14 @@ class TimestampTests(unittest.TestCase):
                 python = SimpleNamespace(BaseOptions=Mock(Delegate=SimpleNamespace(CPU=1, GPU=2)))
                 output = OutputBuffer()
                 preview = PreviewFactory()
+                template_path = 'pose_templates.csv'
+                create_template = Mock()
                 namespace = dict(csv=csv, cv2=cv2, vision=vision, python=python, math=math, Path=Path,
                                  PoseCsvRecorder=PoseCsvRecorder, get_csv_path=get_csv_path,
+                                 get_pose_template_csv_path=Mock(return_value=template_path),
+                                 create_pose_template_csv=create_template,
+                                 load_pose_templates=Mock(return_value=[]),
+                                 match_pose_template=Mock(return_value=None),
                                  time=SimpleNamespace(monotonic_ns=Mock(side_effect=[x * 1000000 for x in clock])),
                                  mp=SimpleNamespace(Image=Mock(), ImageFormat=SimpleNamespace(SRGB=1)),
                                  get_pose_rotations=lambda pose: {joint: (0, 0, 0, None) for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')},
@@ -505,6 +666,7 @@ class TimestampTests(unittest.TestCase):
                 with patch('builtins.open', return_value=output) as open_file:
                     run('model', source)
                 open_file.assert_called_once_with(csv_path, mode='w', newline='')
+                create_template.assert_called_once_with(template_path)
                 self.assertEqual([call.args[1] for call in detector.detect_for_video.call_args_list], expected)
                 self.assertEqual(len(preview.frames), len(expected))
                 self.assertTrue(preview.closed)
@@ -513,7 +675,7 @@ class TimestampTests(unittest.TestCase):
 
 
 class WorldLandmarkTests(unittest.TestCase):
-    def test_recording_uses_each_world_pose_for_quality_coordinates_and_rotations(self):
+    def test_recording_stores_only_labeled_rotations_and_frame_timestamps(self):
         image_poses = [landmarks(0.1, 0.1), landmarks(0.2, 0.1)]
         world_poses = [landmarks(1.0, 0.9), landmarks(2.0, 0.9)]
         world_poses[1][23].visibility = 0.1
@@ -532,11 +694,22 @@ class WorldLandmarkTests(unittest.TestCase):
                                  PoseLandmarker=SimpleNamespace(create_from_options=Mock(return_value=detector)))
         python = SimpleNamespace(BaseOptions=Mock(Delegate=SimpleNamespace(CPU=1, GPU=2)))
         output = OutputBuffer()
-        rotations = Mock(side_effect=lambda pose: {joint: (pose[0].x, 0, 0, None)
-                                                   for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')})
+        calculated_rotations = []
+
+        def calculate_rotations(pose):
+            result = {joint: (pose[0].x, 0, 0, None)
+                      for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')}
+            calculated_rotations.append(result)
+            return result
+
+        rotations = Mock(side_effect=calculate_rotations)
         preview = PreviewFactory()
         namespace = dict(csv=csv, cv2=cv2, vision=vision, python=python, math=math, Path=Path,
                          PoseCsvRecorder=PoseCsvRecorder, get_csv_path=get_csv_path,
+                         get_pose_template_csv_path=Mock(return_value='pose_templates.csv'),
+                         create_pose_template_csv=Mock(),
+                         load_pose_templates=Mock(return_value=[]),
+                         match_pose_template=Mock(return_value=('pose-a', 0.83)),
                          mp=SimpleNamespace(Image=Mock(), ImageFormat=SimpleNamespace(SRGB=1)),
                          get_pose_rotations=rotations,
                          calculate_spine_rotations=lambda pose: (
@@ -548,11 +721,14 @@ class WorldLandmarkTests(unittest.TestCase):
             run('model', 'video')
         rows = list(csv.reader(io.StringIO(output.getvalue())))
         self.assertEqual(len(rows), 3)
-        self.assertEqual([float(row[2]) for row in rows[1:]], [1.0, 2.0])
         header = rows[0]
-        self.assertTrue(all(f'x{index}' in header for index in (21, 22, 23, 24)))
-        self.assertEqual([float(row[header.index('x21')]) for row in rows[1:]], [1.0, 2.0])
-        self.assertEqual([float(row[header.index('x24')]) for row in rows[1:]], [1.0, 2.0])
+        expected_rotations = [f'{joint}_{axis}'
+                              for joint in ('l_sh', 'l_el', 'r_sh', 'r_el', 'spine')
+                              for axis in ('yaw', 'pitch', 'roll')]
+        self.assertEqual(header, ['frame', 'timestamp', *expected_rotations])
+        self.assertEqual([int(row[0]) for row in rows[1:]], [1, 1])
+        self.assertEqual([int(row[1]) for row in rows[1:]], [10, 10])
+        self.assertTrue(all(len(row) == len(header) for row in rows[1:]))
         self.assertEqual([float(row[header.index('l_sh_yaw')]) for row in rows[1:]], [1.0, 2.0])
         for column, values in (
             ('spine_yaw', ['1.0', '']),
@@ -564,7 +740,11 @@ class WorldLandmarkTests(unittest.TestCase):
         draw_calls = namespace['draw_landmarks_on_image'].call_args_list
         self.assertEqual(len(draw_calls), 1)
         self.assertIs(draw_calls[0].args[1], result)
-        self.assertEqual([call.args[2] for call in draw_calls], [False])
+        self.assertEqual(draw_calls[0].args[2], calculated_rotations)
+        self.assertFalse(draw_calls[0].args[3])
+        self.assertEqual(draw_calls[0].args[4], [('pose-a', 0.83), ('pose-a', 0.83)])
+        namespace['load_pose_templates'].assert_called_once_with('pose_templates.csv')
+        namespace['match_pose_template'].assert_called()
         self.assertEqual(len(preview.frames), 1)
         self.assertTrue(preview.closed)
 
@@ -586,17 +766,25 @@ class WorldLandmarkTests(unittest.TestCase):
         python = SimpleNamespace(BaseOptions=Mock(Delegate=SimpleNamespace(CPU=1, GPU=2)))
         recorder = Mock()
         draw_landmarks = Mock(return_value=SimpleNamespace(shape=(100, 100, 3)))
+        pose_rotations = {'l_sh': (None, None, None, None)}
         namespace = dict(cv2=cv2, vision=vision, python=python,
                          mp=SimpleNamespace(Image=Mock(), ImageFormat=SimpleNamespace(SRGB=1)),
                          PoseCsvRecorder=Mock(return_value=recorder), get_csv_path=Mock(return_value='pose.csv'),
-                         get_pose_rotations=Mock(), calculate_spine_rotations=Mock(),
+                         get_pose_template_csv_path=Mock(return_value='pose_templates.csv'),
+                         create_pose_template_csv=Mock(),
+                         load_pose_templates=Mock(return_value=[]),
+                         match_pose_template=Mock(return_value=('valid', 0.75)),
+                         get_pose_rotations=Mock(return_value=pose_rotations),
+                         calculate_spine_rotations=Mock(),
                          draw_landmarks_on_image=draw_landmarks,
                          VideoPreview=Mock(return_value=PreviewFactory()), math=math)
         run = load_function('run', namespace, source='pose_analysis.py')
 
         run('model', 'video')
 
-        self.assertTrue(draw_landmarks.call_args.args[2])
+        self.assertEqual(draw_landmarks.call_args.args[2], [pose_rotations])
+        self.assertTrue(draw_landmarks.call_args.args[3])
+        self.assertEqual(draw_landmarks.call_args.args[4], [None])
         recorder.write.assert_not_called()
 
     def test_renderer_uses_world_confidence_and_draws_the_existing_overlays(self):
@@ -605,14 +793,21 @@ class WorldLandmarkTests(unittest.TestCase):
                                  pose_world_landmarks=[world])
         cv2 = Mock(FONT_HERSHEY_SIMPLEX=0, LINE_AA=0)
         draw_bone = Mock()
+        rotations = {joint: (1.0, 2.0, 3.0, ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+                     for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')}
         namespace = dict(cv2=cv2, np=SimpleNamespace(copy=lambda img: img), math=math,
-                         get_pose_rotations=lambda pose: {joint: (0, 0, 0, ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
-                                                         for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')},
                          calculate_spine_rotations=lambda pose: (0, 0, 25, None),
                          draw_bone=draw_bone, draw_world_skeleton=Mock())
         draw = load_function('draw_landmarks_on_image', namespace)
-        draw(SimpleNamespace(shape=(100, 100, 3)), result)
-        self.assertTrue(all('(0.80)' in call.args[1] for call in cv2.putText.call_args_list))
+        draw(SimpleNamespace(shape=(100, 100, 3)), result, [rotations], False,
+             [('pose-id', 0.875)])
+        overlay_labels = [call.args[1] for call in cv2.putText.call_args_list]
+        self.assertTrue(all('(0.80)' in label for label in overlay_labels
+                            if 'MATCH ID:' not in label))
+        self.assertTrue(any('Y:1.0 P:2.0 R:3.0' in call.args[1]
+                            for call in cv2.putText.call_args_list))
+        self.assertTrue(any('MATCH ID:pose-id SIM:0.88' in call.args[1]
+                            for call in cv2.putText.call_args_list))
         self.assertEqual(cv2.circle.call_count, 6)
         self.assertEqual(draw_bone.call_count, 4)
 
@@ -623,12 +818,11 @@ class WorldLandmarkTests(unittest.TestCase):
                                  pose_world_landmarks=[world])
         cv2 = Mock(FONT_HERSHEY_SIMPLEX=0, LINE_AA=0)
         namespace = dict(cv2=cv2, np=SimpleNamespace(copy=lambda img: img), math=math,
-                         get_pose_rotations=lambda pose: {joint: (0, 0, 0, None)
-                                                         for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')},
                          calculate_spine_rotations=lambda pose: (0, 0, 25, None),
                          draw_world_skeleton=Mock())
         draw = load_function('draw_landmarks_on_image', namespace)
-        draw(SimpleNamespace(shape=(100, 100, 3)), result)
+        rotations = {joint: (0, 0, 0, None) for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')}
+        draw(SimpleNamespace(shape=(100, 100, 3)), result, [rotations])
         self.assertFalse(any('SPINE ' in call.args[1] for call in cv2.putText.call_args_list))
 
 class WorldSkeletonInsetTests(unittest.TestCase):
@@ -791,15 +985,14 @@ class WorldSkeletonInsetTests(unittest.TestCase):
             cv2=Mock(FONT_HERSHEY_SIMPLEX=0, LINE_AA=0),
             np=SimpleNamespace(copy=lambda frame: frame),
             math=math,
-            get_pose_rotations=lambda _pose: {
-                joint: (None, None, None, None)
-                for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')},
             calculate_spine_rotations=lambda _pose: (None, None, None, None),
             draw_bone=Mock(),
             draw_world_skeleton=draw_inset)
         draw = load_function('draw_landmarks_on_image', namespace)
 
-        draw(self.image, result)
+        rotations = {joint: (None, None, None, None)
+                     for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')}
+        draw(self.image, result, [rotations])
 
         draw_inset.assert_called_once_with(self.image, self.world)
 
@@ -813,12 +1006,6 @@ class RotationLabelTests(unittest.TestCase):
             world_poses[0][23].visibility = 0.1
         cv2 = Mock(FONT_HERSHEY_SIMPLEX=0, LINE_AA=0)
         namespace = dict(cv2=cv2, np=SimpleNamespace(copy=lambda frame: frame), math=math,
-                         get_pose_rotations=lambda pose: {
-                             'l_sh': (pose[0].x, 2, 3, None),
-                             'l_el': (pose[0].x + 10, 12, 13, None),
-                             'r_sh': (pose[0].x + 20, 22, 23, None),
-                             'r_el': (pose[0].x + 30, 32, 33, None),
-                         },
                          calculate_spine_rotations=lambda pose: (
                              pose[0].x * 10, pose[0].x * 20, pose[0].x * 30, None),
                          draw_world_skeleton=Mock(),
@@ -827,7 +1014,14 @@ class RotationLabelTests(unittest.TestCase):
         image_poses = [landmarks(index + 0.1, 0.9) for index in range(pose_count)]
         detection_result = SimpleNamespace(pose_landmarks=image_poses,
                                            pose_world_landmarks=world_poses)
-        draw(SimpleNamespace(shape=(frame_height, frame_width, 3)), detection_result)
+        pose_rotations = [{
+            'l_sh': (pose[0].x, 2, 3, None),
+            'l_el': (pose[0].x + 10, 12, 13, None),
+            'r_sh': (pose[0].x + 20, 22, 23, None),
+            'r_el': (pose[0].x + 30, 32, 33, None),
+        } for pose in world_poses]
+        draw(SimpleNamespace(shape=(frame_height, frame_width, 3)), detection_result,
+             pose_rotations)
         labels = [call.args[1] for call in cv2.putText.call_args_list
                   if call.args[5] == (255, 255, 255)]
         positions = [call.args[2] for call in cv2.putText.call_args_list
