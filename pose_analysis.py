@@ -260,10 +260,33 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
       help='Hardware to run the model on.',
       choices=sorted(DELEGATES),
       default='cpu')
+  parser.add_argument(
+      '--headless',
+      nargs='+',
+      metavar='VIDEO_OR_FOLDER',
+      help='Process video files or folders without any window and write '
+      '<stem>_data.csv and <stem>_landmarks.csv for each video.')
+  parser.add_argument(
+      '--output-dir',
+      help='Folder for headless CSV output. Defaults to next to each video.',
+      default=None)
+  parser.add_argument(
+      '--num-poses',
+      type=int,
+      help='Maximum number of people to detect in headless mode.',
+      default=1)
   args = parser.parse_args(argv)
 
   model_path = args.model or hf_hub_download(
       repo_id=MODEL_REPO, filename=MODEL_FILENAME)
+
+  if getattr(args, 'headless', None):
+    from pose_batch import run_batch
+    summaries = run_batch(model_path, args.headless, args.output_dir,
+                          DELEGATES[args.delegate], args.num_poses)
+    if not summaries or any('error' in summary for summary in summaries):
+      raise SystemExit(1)
+    return
   video_source = args.video
   delegate_str = args.delegate
 

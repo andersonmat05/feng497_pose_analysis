@@ -88,3 +88,52 @@ class PoseCsvRecorder:
 
   def close(self):
     self.file.close()
+
+# MediaPipe Pose landmark order (33 points).
+LANDMARK_NAMES = (
+    'nose', 'left_eye_inner', 'left_eye', 'left_eye_outer', 'right_eye_inner',
+    'right_eye', 'right_eye_outer', 'left_ear', 'right_ear', 'mouth_left',
+    'mouth_right', 'left_shoulder', 'right_shoulder', 'left_elbow', 'right_elbow',
+    'left_wrist', 'right_wrist', 'left_pinky', 'right_pinky', 'left_index',
+    'right_index', 'left_thumb', 'right_thumb', 'left_hip', 'right_hip',
+    'left_knee', 'right_knee', 'left_ankle', 'right_ankle', 'left_heel',
+    'right_heel', 'left_foot_index', 'right_foot_index')
+
+LANDMARK_FIELDS = ('x', 'y', 'z', 'visibility')
+
+
+def get_landmark_csv_path(video_path, output_dir=None):
+  """Return the raw-landmark CSV path for a video file."""
+  video_path = Path(video_path)
+  folder = Path(output_dir) if output_dir else video_path.parent
+  return folder / f'{video_path.stem}_landmarks.csv'
+
+
+def landmark_columns():
+  columns = []
+  for name in LANDMARK_NAMES:
+    columns.extend(f'{name}_{field}' for field in LANDMARK_FIELDS)
+  return columns
+
+
+class LandmarkCsvRecorder:
+  """Write raw MediaPipe world landmarks (metres, hip-centred) per frame and pose."""
+
+  def __init__(self, path):
+    self.file = open(path, mode='w', newline='')
+    self.writer = csv.writer(self.file)
+    self.writer.writerow(['frame', 'timestamp', 'pose_index', 'low_visibility',
+                          *landmark_columns()])
+
+  def write(self, frame_count, timestamp_ms, pose_index, world_landmarks,
+            low_visibility=False):
+    if len(world_landmarks) != len(LANDMARK_NAMES):
+      raise ValueError(f'Expected {len(LANDMARK_NAMES)} landmarks, '
+                       f'got {len(world_landmarks)}')
+    row = [frame_count, timestamp_ms, pose_index, int(bool(low_visibility))]
+    for landmark in world_landmarks:
+      row.extend(getattr(landmark, field) for field in LANDMARK_FIELDS)
+    self.writer.writerow(row)
+
+  def close(self):
+    self.file.close()
