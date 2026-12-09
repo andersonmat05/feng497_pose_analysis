@@ -2,17 +2,25 @@
 
 Source: https://zenodo.org/records/23104965 (Vakanski et al., Data 2018, 3(1), 2).
 Kinect files are comma separated, one frame per row, 66 values = 22 joints x 3.
-Positions are millimetres; the waist is absolute (Kinect origin) and every other
-joint is an offset relative to its parent. Angles are degrees (Euler triplets).
+The waist is absolute (Kinect origin) and every other joint is an offset in its
+parent's local frame. Angles are degrees, (x, y, z) per joint.
+
+Checked against the real files and the authors' MATLAB code (Animation.m in
+``UI-PRMD Visualize.zip``) on 2026-12-09:
+* positions are CENTIMETRES, not millimetres as the README says (shoulder
+  width comes out 0.30–0.34 m, waist height ~0.8 m);
+* local rotation is R = Rz(z) @ Ry(y) @ Rx(x) (``eulers_2_rot_matrix``), even
+  though the paper says "YXZ";
+* coordinates are right-handed (+x screen right, +y up, +z out of the screen).
 
 Absolute positions are rebuilt with forward kinematics:
     R_global[j] = R_global[parent] @ R_local[j]
     p[j]        = p[parent] + R_global[parent] @ offset[j]
-
-UNVERIFIED until checked against the real files and the authors' MATLAB code
-(``UI-PRMD Visualize.zip``): the Euler order used to build ``R_local`` and the
-Kinect → MediaPipe axis mapping. Both are parameters so they can be fixed
-after that check without touching the rest of the pipeline.
+Animation.m does the same, except that it rotates the collars by the chest's
+local rotation only. Over all correct m07–m10 recordings full FK gave a
+steadier resting arm and a consistent torso/feet direction in every file
+(handedness cosine >= 0.89 vs 0.23 with the Animation.m shortcut), so full FK
+is used. In m07 the moving arm matches the paper's Table 4 (s07, s10 left).
 """
 import re
 from dataclasses import dataclass
@@ -23,6 +31,7 @@ import numpy as np
 from datasets.common import INDEX, Skeleton, center_on_hips, empty_frames
 
 FPS = 30.0
+METRES_PER_UNIT = 0.01   # files are in centimetres
 
 KINECT_JOINTS = (
     'waist', 'spine', 'chest', 'neck', 'head', 'head_tip',
@@ -51,10 +60,11 @@ KINECT_TO_MEDIAPIPE = {
     'left_toes': 'left_foot_index', 'right_toes': 'right_foot_index',
 }
 
-# Kinect camera space: x to the sensor's left, y up, z out of the sensor
-# towards the subject. MediaPipe world: x image-right, y down, z away from the
-# camera. That is a 180° turn about z (a proper rotation, no mirroring).
-KINECT_TO_MEDIAPIPE_AXES = np.diag([-1.0, -1.0, 1.0])
+# UI-PRMD (Brekel) space: +x screen right, +y up, +z out of the screen.
+# MediaPipe world: x image-right, y down, z away from the camera. Flipping y
+# and z is a 180° turn about x (a proper rotation, no mirroring). Arm and
+# spine angles are torso/pelvis-relative, so only handedness matters here.
+KINECT_TO_MEDIAPIPE_AXES = np.diag([1.0, -1.0, -1.0])
 
 MOVEMENTS = {
     1: 'deep_squat', 2: 'hurdle_step', 3: 'inline_lunge', 4: 'side_lunge',
@@ -89,7 +99,7 @@ def _rz(angle):
 _AXIS_ROTATIONS = {'x': _rx, 'y': _ry, 'z': _rz}
 
 
-def euler_matrix(angles_deg, order='yxz'):
+def euler_matrix(angles_deg, order='zyx'):
   """Build R = R_a @ R_b @ R_c for ``order`` 'abc'; angles are given as (x, y, z)."""
   radians = dict(zip('xyz', np.radians(np.asarray(angles_deg, dtype=float))))
   rotation = np.eye(3)
@@ -106,7 +116,7 @@ def read_kinect_file(path):
   return data.reshape(len(data), len(KINECT_JOINTS), 3)
 
 
-def forward_kinematics(offsets, angles=None, euler_order='yxz'):
+def forward_kinematics(offsets, angles=None, euler_order='zyx'):
   """Turn parent-relative offsets (frames, 22, 3) into absolute positions.
 
   With ``angles`` None the offsets are only summed along the chain, which is
@@ -129,9 +139,10 @@ def forward_kinematics(offsets, angles=None, euler_order='yxz'):
   return absolute
 
 
-def kinect_to_skeleton(absolute_mm, meta=None, axes=KINECT_TO_MEDIAPIPE_AXES, fps=FPS):
-  """Map absolute Kinect joints (frames, 22, 3) in mm to the common Skeleton."""
-  absolute_m = np.asarray(absolute_mm, dtype=float) / 1000.0 @ np.asarray(axes).T
+def kinect_to_skeleton(absolute, meta=None, axes=KINECT_TO_MEDIAPIPE_AXES, fps=FPS,
+                       metres_per_unit=METRES_PER_UNIT):
+  """Map absolute Kinect joints (frames, 22, 3) in file units to the common Skeleton."""
+  absolute_m = np.asarray(absolute, dtype=float) * metres_per_unit @ np.asarray(axes).T
   points, visibility = empty_frames(len(absolute_m))
   for kinect_name, mediapipe_name in KINECT_TO_MEDIAPIPE.items():
     points[:, INDEX[mediapipe_name]] = absolute_m[:, KINECT_JOINTS.index(kinect_name)]
@@ -186,7 +197,7 @@ def find_recordings(root, sensor='kinect'):
   return recordings
 
 
-def load_recording(recording, euler_order='yxz', axes=KINECT_TO_MEDIAPIPE_AXES):
+def load_recording(recording, euler_order='zyx', axes=KINECT_TO_MEDIAPIPE_AXES):
   """Load one Kinect recording into the common Skeleton format."""
   offsets = read_kinect_file(recording.positions_path)
   angles = read_kinect_file(recording.angles_path) if recording.angles_path else None

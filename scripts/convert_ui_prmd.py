@@ -40,7 +40,7 @@ def main(argv=None):
   parser.add_argument('--root', default='data/raw/ui_prmd')
   parser.add_argument('--out', default='data/processed/ui_prmd')
   parser.add_argument('--movements', type=int, nargs='*', default=list(ui_prmd.SHOULDER_MOVEMENTS))
-  parser.add_argument('--euler-order', default='yxz')
+  parser.add_argument('--euler-order', default='zyx')
   parser.add_argument('--check-only', action='store_true',
                       help='Only print sanity checks for a few files; write nothing.')
   args = parser.parse_args(argv)

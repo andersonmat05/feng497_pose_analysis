@@ -13,10 +13,11 @@ from pose_processing import get_pose_rotations
 def kinect_pose(arms='t'):
   """Synthetic UI-PRMD Kinect frame (mm) of a subject facing the sensor.
 
-  Kinect camera space: subject's left is -x, up is +y, subject's forward is -z.
+  UI-PRMD axes (+x screen right, +y up, +z out of the screen) with the subject
+  facing the viewer: left is +x, forward is +z. Built in mm; the adapter is told the unit.
   Returns parent-relative offsets of shape (1, 22, 3) like the dataset files.
   """
-  left, up, forward = np.array([-1, 0, 0]), np.array([0, 1, 0]), np.array([0, 0, -1])
+  left, up, forward = np.array([1, 0, 0]), np.array([0, 1, 0]), np.array([0, 0, 1])
   base = np.array([0.0, 900.0, 2500.0])
   joints = {'waist': base, 'spine': base + 150 * up, 'chest': base + 300 * up,
             'neck': base + 450 * up, 'head': base + 550 * up, 'head_tip': base + 650 * up}
@@ -44,7 +45,7 @@ def kinect_pose(arms='t'):
 def convert(arms):
   offsets = kinect_pose(arms)
   absolute = ui_prmd.forward_kinematics(offsets, np.zeros_like(offsets))
-  return ui_prmd.kinect_to_skeleton(absolute)
+  return ui_prmd.kinect_to_skeleton(absolute, metres_per_unit=0.001)
 
 
 class CommonSkeletonTests(unittest.TestCase):
@@ -103,7 +104,8 @@ class UiPrmdTPoseTests(unittest.TestCase):
   def test_mirrored_axes_are_caught_by_handedness_check(self):
     offsets = kinect_pose('t')
     absolute = ui_prmd.forward_kinematics(offsets, np.zeros_like(offsets))
-    mirrored = ui_prmd.kinect_to_skeleton(absolute, axes=np.diag([1.0, -1.0, 1.0]))
+    mirrored = ui_prmd.kinect_to_skeleton(absolute, axes=np.diag([1.0, -1.0, 1.0]),
+                                          metres_per_unit=0.001)
     self.assertLess(check_handedness(mirrored), -0.99)
 
 
@@ -165,3 +167,43 @@ class FindRecordingsTests(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+
+UI_PRMD_ROOT = Path(__file__).resolve().parent / 'data' / 'raw' / 'ui_prmd'
+
+
+@unittest.skipUnless((UI_PRMD_ROOT / 'Segmented Movements').exists(),
+                     'UI-PRMD not downloaded to data/raw/ui_prmd')
+class UiPrmdRealDataTests(unittest.TestCase):
+  """Sanity checks on the real files; skipped when the dataset is absent."""
+
+  @staticmethod
+  def abduction_angle(skeleton, side):
+    shoulder = skeleton.points[:, INDEX[f'{side}_shoulder']]
+    elbow = skeleton.points[:, INDEX[f'{side}_elbow']]
+    hip = skeleton.points[:, INDEX[f'{side}_hip']]
+    a, b = elbow - shoulder, hip - shoulder
+    cosine = np.sum(a * b, axis=1) / np.linalg.norm(a, axis=1) / np.linalg.norm(b, axis=1)
+    return np.degrees(np.arccos(np.clip(cosine, -1, 1)))
+
+  def load(self, subject):
+    recordings = [r for r in ui_prmd.find_recordings(UI_PRMD_ROOT)
+                  if (r.movement, r.subject, r.episode, r.correct) == (7, subject, 1, True)]
+    self.assertEqual(len(recordings), 1)
+    return ui_prmd.load_recording(recordings[0]), recordings[0].arm
+
+  def test_shoulder_abduction_moves_the_arm_from_table_4(self):
+    for subject in (1, 7):
+      skeleton, arm = self.load(subject)
+      other = 'left' if arm == 'right' else 'right'
+      moving = self.abduction_angle(skeleton, arm)
+      resting = self.abduction_angle(skeleton, other)
+      self.assertGreater(moving.max() - moving.min(), 100, subject)
+      self.assertLess(resting.max() - resting.min(), 20, subject)
+
+  def test_body_size_and_handedness_are_plausible(self):
+    skeleton, _ = self.load(1)
+    frame = skeleton.points[0]
+    width = np.linalg.norm(frame[INDEX['left_shoulder']] - frame[INDEX['right_shoulder']])
+    self.assertTrue(0.25 < width < 0.45, width)
+    self.assertGreater(check_handedness(skeleton), 0.8)
