@@ -3,6 +3,7 @@
 Usage:
   .venv/bin/python scripts/evaluate.py --dataset ui_prmd   # → out/ui_prmd_results.md
   .venv/bin/python scripts/evaluate.py --dataset irds      # → out/irds_results.md
+  add --plane-rule to also tune the optional plane-of-elevation rule (not in Table 3)
 
 For each exercise group: (a) the proposal's initial thresholds unchanged and
 (b) thresholds tuned with leave-one-subject-out. Per-repetition features are
@@ -20,10 +21,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from datasets.common import load_landmark_csv  # noqa: E402
 from features import repetition_features  # noqa: E402
-from scoring import ERRORS, Rules, evaluate, leave_one_subject_out, metrics  # noqa: E402
+from scoring import (PLANE_SEARCH_SPACE, Rules, active_errors, evaluate,  # noqa: E402
+                     leave_one_subject_out, metrics)
 
 FEATURE_KEYS = ('peak_angle', 'rom', 'duration_s', 'mean_omega', 'trunk_lean_change',
-                'shoulder_elevation', 'elbow_min')
+                'shoulder_elevation', 'elbow_min', 'plane_angle')
 RULE_NAMES = ('target_peak', 'max_trunk_lean', 'max_elevation', 'min_elbow', 'min_duration')
 
 # Each group: (title, exercise for the rules, row filter).
@@ -75,12 +77,13 @@ def compute_features(index_rows, exercise_of):
   return rows
 
 
-def report_group(title, exercise, subset):
+def report_group(title, exercise, subset, plane_rule=False):
   labels = [r['correct'] for r in subset]
   subjects = [r['subject'] for r in subset]
   start = Rules.for_exercise(exercise)
   default_metrics = metrics(labels, [evaluate(r, start)[0] for r in subset])
-  tuned_predictions, fold_rules = leave_one_subject_out(subset, labels, subjects, start)
+  tuned_predictions, fold_rules = leave_one_subject_out(
+      subset, labels, subjects, start, search_space=PLANE_SEARCH_SPACE if plane_rule else None)
   tuned_metrics = metrics(labels, tuned_predictions)
   n_ok, n_bad = sum(labels), len(labels) - sum(labels)
   lines = [f'## {title}', '',
@@ -93,7 +96,7 @@ def report_group(title, exercise, subset):
                  f"{m['precision']:.2f} | {m['recall']:.2f} | {m['f1']:.2f} | "
                  f"{m['kappa']:.2f} | {m['tp']}/{m['fn']}/{m['fp']}/{m['tn']} |")
   lines += ['', 'Proposal eşikleriyle hangi kural ne sıklıkla tetiklendi (doğru / hatalı tekrarlarda):', '']
-  for name, fires in ERRORS:
+  for name, fires in active_errors(start):
     ok = [fires(r, start) for r in subset if r['correct']]
     bad = [fires(r, start) for r in subset if not r['correct']]
     lines.append(f'- `{name}`: %{100 * np.mean(ok) if ok else float("nan"):.0f} / '
@@ -105,7 +108,7 @@ def report_group(title, exercise, subset):
     lines.append(f'- {key}: {fmt(statistics.median(ok)) if ok else "-"} / '
                  f'{fmt(statistics.median(bad)) if bad else "-"}')
   lines += ['', 'LOSO katlarında seçilen eşikler (medyan; "kapalı" = kural kullanılmadı):', '']
-  for name in RULE_NAMES:
+  for name in RULE_NAMES + (('max_plane_deviation',) if plane_rule else ()):
     values = [getattr(rules, name) for rules in fold_rules.values()]
     finite = [v for v in values if np.isfinite(v)]
     text = fmt(statistics.median(finite)) if finite else 'kapalı'
@@ -121,6 +124,8 @@ def main(argv=None):
   parser.add_argument('--dataset', choices=sorted(DATASETS), default='ui_prmd')
   parser.add_argument('--index', help='Defaults to data/processed/<dataset>/index.csv')
   parser.add_argument('--report', help='Defaults to out/<dataset>_results.md')
+  parser.add_argument('--plane-rule', action='store_true',
+                      help='Also tune the plane-of-elevation rule (not in Table 3)')
   args = parser.parse_args(argv)
   config = DATASETS[args.dataset]
   index_path = Path(args.index or f'data/processed/{args.dataset}/index.csv')
@@ -147,7 +152,8 @@ def main(argv=None):
     subset = [r for r in rows if keep({**r, 'movement': str(r['movement'])})]
     if not subset:
       continue
-    group_lines, default_metrics, tuned_metrics = report_group(title, exercise, subset)
+    group_lines, default_metrics, tuned_metrics = report_group(title, exercise, subset,
+                                                               args.plane_rule)
     lines += group_lines
     print(f"{title}: proposal acc {default_metrics['accuracy']:.2f} | LOSO acc "
           f"{tuned_metrics['accuracy']:.2f} bal {tuned_metrics['balanced_accuracy']:.2f} "

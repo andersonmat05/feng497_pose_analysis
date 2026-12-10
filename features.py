@@ -9,12 +9,19 @@ Per frame:
   elbow        angle at the elbow between the directions to shoulder and wrist (180° = straight)
   trunk_incl   angle between vertical and the hip-mid → shoulder-mid line
   elevation    rise of the shoulder above its neutral position / trunk length
+  plane        plane of elevation of the upper arm in the trunk frame: 0° = straight
+               out to the side (frontal plane), +90° = forward, -90° = backward.
+               Not in the proposal: added because the most common abduction error
+               in REHAB24-6 is the arm drifting forward. Needs 3D points; with 2D
+               image points it carries no information.
 
 Per repetition (``repetition_features``): peak angle, ROM (peak − neutral),
 % of target, duration (movement start → return to neutral), mean and peak
 angular velocity, and compensation relative to the neutral pose at the start:
 maximum trunk-inclination change, maximum shoulder elevation, minimum elbow
 angle. Smoothness is not defined in the proposal yet and is left out.
+``plane_angle`` is the median plane of elevation in the upper half of the
+movement (where the arm is far enough from the trunk for the plane to be defined).
 """
 import numpy as np
 
@@ -23,6 +30,8 @@ from datasets.common import INDEX
 UP = np.array([0.0, -1.0, 0.0])
 
 TARGET_PEAK = {'flexion': 150.0, 'abduction': 150.0, 'extension': 40.0}
+# Expected plane of elevation (see ``plane`` above) for each exercise.
+TARGET_PLANE = {'flexion': 90.0, 'abduction': 0.0, 'extension': -90.0}
 
 
 def _angle(a, b):
@@ -49,6 +58,23 @@ def _points(skeleton, name):
   return skeleton.points[:, INDEX[name]]
 
 
+def _unit(vectors):
+  with np.errstate(invalid='ignore', divide='ignore'):
+    return vectors / np.linalg.norm(vectors, axis=-1, keepdims=True)
+
+
+def _plane_of_elevation(upper_arm, left_shoulder, right_shoulder, trunk, side):
+  """Signed angle of the arm's horizontal part (in the trunk frame) from straight lateral."""
+  up = _unit(trunk)
+  across = left_shoulder - right_shoulder                  # towards the subject's left
+  across = _unit(across - np.sum(across * up, axis=-1, keepdims=True) * up)
+  forward = np.cross(across, up)                           # out of the chest (right-handed)
+  lateral = across if side == 'left' else -across
+  horizontal = upper_arm - np.sum(upper_arm * up, axis=-1, keepdims=True) * up
+  return np.degrees(np.arctan2(np.sum(horizontal * forward, axis=-1),
+                               np.sum(horizontal * lateral, axis=-1)))
+
+
 def frame_features(skeleton, side):
   """Return per-frame theta, elbow, trunk inclination, trunk length and shoulder height."""
   shoulder = _points(skeleton, f'{side}_shoulder')
@@ -58,6 +84,7 @@ def frame_features(skeleton, side):
   shoulder_mid = (_points(skeleton, 'left_shoulder') + _points(skeleton, 'right_shoulder')) / 2
   hip_mid = (_points(skeleton, 'left_hip') + _points(skeleton, 'right_hip')) / 2
   trunk = shoulder_mid - hip_mid
+  left_shoulder, right_shoulder = _points(skeleton, 'left_shoulder'), _points(skeleton, 'right_shoulder')
   return {
       'theta': _angle(elbow - shoulder, hip - shoulder),
       'elbow': _angle(shoulder - elbow, wrist - elbow),
@@ -65,6 +92,7 @@ def frame_features(skeleton, side):
       'trunk_length': np.linalg.norm(trunk, axis=1),
       # Height relative to the hips so that whole-body sway does not count as a shrug.
       'shoulder_height': (shoulder - hip_mid) @ UP,
+      'plane': _plane_of_elevation(elbow - shoulder, left_shoulder, right_shoulder, trunk, side),
   }
 
 
@@ -90,6 +118,8 @@ def repetition_features(skeleton, side, exercise=None, neutral_frames=3,
   omega = np.abs(np.diff(theta)) / dt
   active = omega[start:end] if end > start else omega
   target = TARGET_PEAK.get(exercise)
+  raised = theta >= neutral_theta + 0.5 * (peak - neutral_theta)
+  planes = per_frame['plane'][raised & np.isfinite(per_frame['plane'])]
   return {
       'peak_angle': peak,
       'neutral_angle': neutral_theta,
@@ -103,6 +133,7 @@ def repetition_features(skeleton, side, exercise=None, neutral_frames=3,
       'shoulder_elevation': float(np.nanmax(per_frame['shoulder_height'] - neutral_height)
                                   / trunk_length),
       'elbow_min': float(np.nanmin(per_frame['elbow'][start:end + 1])),
+      'plane_angle': float(np.median(planes)) if len(planes) else np.nan,
   }
 
 

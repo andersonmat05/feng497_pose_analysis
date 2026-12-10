@@ -5,15 +5,20 @@ import numpy as np
 
 from datasets.common import INDEX, Skeleton, empty_frames
 from features import frame_features, repetition_features, symmetry_index
-from scoring import OFF, Rules, evaluate, leave_one_subject_out, metrics, tune_rules
+from dataclasses import replace
+
+from scoring import (OFF, PLANE_SEARCH_SPACE, Rules, evaluate, leave_one_subject_out, metrics,
+                     plane_deviation, tune_rules)
+from validation import agreement, best_lag
 
 
-def abduction(peaks, fps=30, seconds=4.0, lean=0.0, shrug=0.0, elbow_bend=0.0):
+def abduction(peaks, fps=30, seconds=4.0, lean=0.0, shrug=0.0, elbow_bend=0.0, plane=0.0):
   """Synthetic right-arm abduction in MediaPipe world axes (y down), facing the camera.
 
   The arm rises from the side to ``peaks`` degrees and back, following a sine.
   ``lean`` tilts the trunk sideways (degrees at the peak), ``shrug`` raises the
-  right shoulder (metres at the peak), ``elbow_bend`` flexes the elbow (degrees).
+  right shoulder (metres at the peak), ``elbow_bend`` flexes the elbow (degrees),
+  ``plane`` turns the arm's path forward from the side by that many degrees.
   """
   frames = int(seconds * fps)
   points, visibility = empty_frames(frames)
@@ -27,7 +32,10 @@ def abduction(peaks, fps=30, seconds=4.0, lean=0.0, shrug=0.0, elbow_bend=0.0):
     left_shoulder = shoulder_mid + 0.18 * across
     right_shoulder = shoulder_mid - 0.18 * across + shrug * phase * up
     angle = math.radians(peaks * phase)
-    arm = -math.cos(angle) * up - math.sin(angle) * across       # right arm moves to -x
+    forward = np.cross(across, up)                               # towards the camera
+    turn = math.radians(plane)
+    sideways = math.cos(turn) * -across + math.sin(turn) * forward
+    arm = -math.cos(angle) * up + math.sin(angle) * sideways     # right arm moves to -x
     elbow = right_shoulder + 0.28 * arm
     bend = math.radians(elbow_bend * phase)
     forearm = math.cos(bend) * arm + math.sin(bend) * np.array([0.0, 0.0, -1.0])
@@ -121,3 +129,64 @@ class ScoringTests(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+
+class ValidationTests(unittest.TestCase):
+  def test_agreement_reports_bias_and_limits(self):
+    reference = np.array([10.0, 20.0, 30.0, 40.0, np.nan])
+    estimate = np.array([12.0, 21.0, 33.0, 42.0, 50.0])
+    stats = agreement(reference, estimate)
+    self.assertEqual(stats['n'], 4)
+    self.assertAlmostEqual(stats['bias'], 2.0)
+    self.assertAlmostEqual(stats['mae'], 2.0)
+    sd = np.std([2.0, 1.0, 3.0, 2.0], ddof=1)
+    self.assertAlmostEqual(stats['loa_low'], 2.0 - 1.96 * sd)
+    self.assertAlmostEqual(stats['loa_high'], 2.0 + 1.96 * sd)
+    self.assertIsNone(agreement([1.0, np.nan], [1.0, 2.0]))
+
+  def test_best_lag_finds_a_delayed_copy(self):
+    t = np.arange(300)
+    reference = 90 + 60 * np.sin(t / 15.0)
+    delayed = np.concatenate([np.full(4, np.nan), reference[:-4]])
+    lag, r = best_lag(reference, delayed)
+    self.assertEqual(lag, 4)
+    self.assertGreater(r, 0.999)
+
+
+class PlaneOfElevationTests(unittest.TestCase):
+  def test_side_and_forward_paths(self):
+    side = repetition_features(abduction(150), 'right', 'abduction', smoothing=1)
+    forward = repetition_features(abduction(150, plane=40), 'right', 'abduction', smoothing=1)
+    self.assertAlmostEqual(side['plane_angle'], 0.0, delta=1.0)
+    self.assertAlmostEqual(forward['plane_angle'], 40.0, delta=1.0)
+    # θ is measured to the shoulder→hip line, which leans inwards, so the path changes it a little.
+    self.assertAlmostEqual(forward['peak_angle'], side['peak_angle'], delta=4.0)
+
+  def test_plane_rule_is_off_by_default_and_catches_forward_drift(self):
+    feats = repetition_features(abduction(155, plane=40), 'right', 'abduction', smoothing=1)
+    rules = Rules.for_exercise('abduction')
+    self.assertTrue(evaluate(feats, rules)[0])
+    correct, errors, _ = evaluate(feats, replace(rules, max_plane_deviation=20.0))
+    self.assertFalse(correct)
+    self.assertEqual(errors, ['wrong_plane'])
+
+  def test_target_plane_per_exercise_and_wrap_around(self):
+    flexion = Rules.for_exercise('flexion')
+    self.assertEqual(flexion.target_plane, 90.0)
+    self.assertAlmostEqual(plane_deviation({'plane_angle': 80.0}, flexion), 10.0)
+    self.assertAlmostEqual(plane_deviation({'plane_angle': -170.0}, Rules(target_plane=170.0)), 20.0)
+    self.assertTrue(math.isnan(plane_deviation({}, flexion)))
+
+  def test_plane_threshold_is_tuned_only_when_asked(self):
+    # Peaks interleave between the classes, so only the plane separates them.
+    cases = ((150, 0, True), (156, 35, False), (162, 5, True), (168, 40, False),
+             (174, 10, True), (180, 45, False))
+    rows = [repetition_features(abduction(peak, plane=plane), 'right', 'abduction', smoothing=1)
+            for peak, plane, _ in cases]
+    labels = [label for _, _, label in cases]
+    start = Rules.for_exercise('abduction')
+    _, default_score = tune_rules(rows, labels, start)
+    rules, plane_score = tune_rules(rows, labels, start, search_space=PLANE_SEARCH_SPACE)
+    self.assertLess(default_score, 1.0)
+    self.assertEqual(plane_score, 1.0)
+    self.assertTrue(10.0 <= rules.max_plane_deviation < 35.0)
