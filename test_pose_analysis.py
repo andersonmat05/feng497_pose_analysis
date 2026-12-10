@@ -600,7 +600,11 @@ class SpineRotationTests(unittest.TestCase):
             self.set_point(index, point)
 
     def set_point(self, index, point):
-        self.world[index].x, self.world[index].y, self.world[index].z = point
+        # Points are written with y up for readability. MediaPipe world landmarks
+        # have y down, so turn them 180 degrees about x (a proper rotation, which
+        # leaves every expected angle unchanged).
+        x, y, z = point
+        self.world[index].x, self.world[index].y, self.world[index].z = x, -y, -z
 
     def test_spine_angles_measure_yaw_pitch_and_roll_against_pelvis(self):
         self.assertAlmostEqual(self.calculate(self.world)[0], 0)
@@ -1021,6 +1025,10 @@ class WorldSkeletonInsetTests(unittest.TestCase):
 
 
 class RotationLabelTests(unittest.TestCase):
+    # Labels are drawn in yellow (RGB frame) over a black outline that sits one
+    # pixel lower, as introduced by the 'improve overlay' change.
+    LABEL_COLOR = (255, 255, 0)
+
     @staticmethod
     def render(pose_count=1, hidden_torso=False, frame_width=640, frame_height=320,
                low_visibility=False):
@@ -1047,9 +1055,9 @@ class RotationLabelTests(unittest.TestCase):
         draw(SimpleNamespace(shape=(frame_height, frame_width, 3)), detection_result,
              pose_rotations, low_visibility)
         labels = [call.args[1] for call in cv2.putText.call_args_list
-                  if call.args[5] == (255, 255, 255)]
+                  if call.args[5] == RotationLabelTests.LABEL_COLOR]
         positions = [call.args[2] for call in cv2.putText.call_args_list
-                     if call.args[5] == (255, 255, 255)]
+                     if call.args[5] == RotationLabelTests.LABEL_COLOR]
         return labels, positions, cv2.putText.call_args_list
 
     def test_labels_are_ordered_at_top_left_and_distinguish_poses(self):
@@ -1066,8 +1074,9 @@ class RotationLabelTests(unittest.TestCase):
         self.assertEqual([y for _, y in positions], sorted(y for _, y in positions))
         self.assertEqual(len(calls), 20)
         self.assertEqual(calls[0].args[5], (0, 0, 0))
-        self.assertEqual(calls[1].args[5], (255, 255, 255))
-        self.assertEqual(calls[0].args[2], calls[1].args[2])
+        self.assertEqual(calls[1].args[5], self.LABEL_COLOR)
+        text_x, text_y = calls[1].args[2]
+        self.assertEqual(calls[0].args[2], (text_x, text_y + 1))
 
     def test_torso_label_is_omitted_when_world_hip_visibility_is_low(self):
         labels, _, _ = self.render(hidden_torso=True)
@@ -1084,10 +1093,10 @@ class RotationLabelTests(unittest.TestCase):
         _, _, large_calls = self.render(frame_width=1280, frame_height=960)
         small_label = next(call for call in small_calls
                            if call.args[1].startswith('L SHOULDER')
-                           and call.args[5] == (255, 255, 255))
+                           and call.args[5] == self.LABEL_COLOR)
         large_label = next(call for call in large_calls
                            if call.args[1].startswith('L SHOULDER')
-                           and call.args[5] == (255, 255, 255))
+                           and call.args[5] == self.LABEL_COLOR)
 
         self.assertEqual(large_label.args[4], small_label.args[4] * 2)
         self.assertEqual(large_label.args[6], small_label.args[6] * 2)

@@ -274,7 +274,8 @@ def calculate_spine_rotations(world):
         hip_axis = np.array([left_hip.x - right_hip.x,
                              left_hip.y - right_hip.y,
                              left_hip.z - right_hip.z])
-        world_up = np.array([0.0, 1.0, 0.0])
+        # MediaPipe world landmarks have +y pointing down, so world-up is -y.
+        world_up = np.array([0.0, -1.0, 0.0])
         pelvis_x = _unit_vector(hip_axis - np.dot(hip_axis, world_up) * world_up)
         if pelvis_x is None:
             return unavailable
