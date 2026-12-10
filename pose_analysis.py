@@ -1,6 +1,7 @@
 import argparse
 import math
 import time
+from pathlib import Path
 from typing import Optional, Sequence
 
 import cv2
@@ -63,7 +64,11 @@ DELEGATES = {
 
 def run(model: str,
         video_source: str,
-        delegate: python.BaseOptions.Delegate = python.BaseOptions.Delegate.CPU
+        delegate: python.BaseOptions.Delegate = python.BaseOptions.Delegate.CPU,
+        exercise: Optional[str] = None,
+        arm: str = 'right',
+        calibration_reps: int = 3,
+        target: Optional[float] = None,
         ) -> None:
   """Detects the pose landmarks in a video file or webcam.
 
@@ -71,6 +76,13 @@ def run(model: str,
     model: Path of the pose landmarker model bundle.
     video_source: Path of the video file or camera index as string.
     delegate: The hardware to run the model on.
+    exercise: 'abduction', 'flexion' or 'extension' to count repetitions and
+      give feedback on screen (exercise_session.py); None shows the pose only.
+    arm: The exercising arm, 'left' or 'right'.
+    calibration_reps: Repetitions done under supervision that become the
+      person's reference before the others are judged (0 = Table 3 rules).
+    target: Target angle entered by the therapist (degrees); used with the
+      Table 3 rules instead of calibration.
   """
   if not video_source:
     sg.popup_ok('No video source specified. Please select a video file or use webcam.')
@@ -145,6 +157,20 @@ def run(model: str,
     return
   pose_template_names = {template['pose_id']: template['name'] for template in pose_templates}
 
+  session = None
+  last_result = None
+  if exercise:
+    from dataclasses import replace
+    from exercise_session import ExerciseSession, draw_feedback, save_results
+    from scoring import Rules
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = fps if math.isfinite(fps) and fps > 1 else 30.0
+    if target is not None:
+      session = ExerciseSession(exercise, arm, fps,
+                                rules=replace(Rules.for_exercise(exercise), target_peak=target))
+    else:
+      session = ExerciseSession(exercise, arm, fps, calibration_reps=calibration_reps)
+
   frame_count = 0
   last_timestamp_ms = -1
   preview = None
@@ -204,6 +230,17 @@ def run(model: str,
     # STEP 5: Process the detection result. Visualize it.
     annotated_image = draw_landmarks_on_image(rgb_frame, detection_result, pose_rotations,
                                               low_visibility, pose_matches, pose_names)
+    if session is not None:
+      if detection_result.pose_landmarks:
+        height, width = rgb_frame.shape[:2]
+        landmarks = detection_result.pose_landmarks[0]
+        image_points = [(lm.x * width, lm.y * height, lm.z * width) for lm in landmarks]
+        feedback = session.update(image_points, [lm.visibility for lm in landmarks])
+      else:
+        feedback = session.update(None)
+      if feedback.finished is not None:
+        last_result = feedback.finished
+      annotated_image = draw_feedback(annotated_image, feedback, session, last_result)
 
     # Create one resizable preview for both video files and camera streams.
     if preview is None:
@@ -212,6 +249,14 @@ def run(model: str,
       break
 
   csv_recorder.close()
+  if session is not None:
+    session.finish()
+    data_path = Path(csv_path)
+    results_path = data_path.with_name(data_path.stem.removesuffix('_data') + '_repetitions.csv')
+    save_results(session, results_path)
+    summary = session.summary()
+    print(f"Repetitions: {summary['repetitions']} (calibration {summary['calibration']}), "
+          f"correct {summary['correct']}/{summary['judged']}, results: {results_path}")
   cap.release()
   if preview is not None:
     preview.close()
@@ -272,6 +317,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
       help='Folder for headless CSV output. Defaults to next to each video.',
       default=None)
   parser.add_argument(
+      '--exercise',
+      choices=('abduction', 'flexion', 'extension'),
+      help='Count repetitions of this exercise and show feedback on screen.',
+      default=None)
+  parser.add_argument(
+      '--arm',
+      choices=('left', 'right'),
+      help='Exercising arm (with --exercise).',
+      default='right')
+  parser.add_argument(
+      '--calibration-reps',
+      type=int,
+      help='Supervised repetitions that set the person\'s reference (default 3; '
+      '0 = Table 3 thresholds).',
+      default=3)
+  parser.add_argument(
+      '--target',
+      type=float,
+      help='Target angle set by the therapist, in degrees (Table 3 rules, no calibration).',
+      default=None)
+  parser.add_argument(
       '--num-poses',
       type=int,
       help='Maximum number of people to detect in headless mode.',
@@ -302,7 +368,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     print('No video source selected. Exiting.')
     return
 
-  run(model_path, video_source, DELEGATES[delegate_str])
+  run(model_path, video_source, DELEGATES[delegate_str], args.exercise, args.arm,
+      args.calibration_reps, args.target)
 
 
 if __name__ == '__main__':
