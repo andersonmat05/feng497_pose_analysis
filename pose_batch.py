@@ -1,8 +1,9 @@
 """Headless batch processing: run pose analysis on video files without any GUI.
 
-For every input video two CSV files are written:
-  <stem>_data.csv       joint rotations (same format as the GUI mode)
-  <stem>_landmarks.csv  raw MediaPipe world landmarks for every detected pose
+For every input video three CSV files are written:
+  <stem>_data.csv             joint rotations (same format as the GUI mode)
+  <stem>_landmarks.csv        raw MediaPipe world landmarks (metres) for every detected pose
+  <stem>_image_landmarks.csv  the same poses' image landmarks in pixels (for 2D angles)
 """
 import math
 from pathlib import Path
@@ -12,7 +13,8 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-from pose_io import LandmarkCsvRecorder, PoseCsvRecorder, get_landmark_csv_path
+from pose_io import (LandmarkCsvRecorder, PoseCsvRecorder, get_image_landmark_csv_path,
+                     get_landmark_csv_path)
 from pose_processing import calculate_spine_rotations, get_pose_rotations
 
 VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv')
@@ -61,7 +63,8 @@ def create_detector(model, delegate, num_poses=1):
     return build(python.BaseOptions.Delegate.CPU)
 
 
-def process_frames(frames, detector, rotation_recorder, landmark_recorder):
+def process_frames(frames, detector, rotation_recorder, landmark_recorder,
+                   image_recorder=None):
   """Run detection over (frame_count, timestamp_ms, rgb_frame) items and record results.
 
   Returns a summary dict with frame and detection counts.
@@ -73,9 +76,13 @@ def process_frames(frames, detector, rotation_recorder, landmark_recorder):
     result = detector.detect_for_video(mp_image, timestamp_ms)
     if result.pose_world_landmarks:
       summary['frames_with_pose'] += 1
+    image_poses = getattr(result, 'pose_landmarks', None) or ()
     for pose_index, world in enumerate(result.pose_world_landmarks or ()):
       low_visibility = is_low_visibility(world)
       landmark_recorder.write(frame_count, timestamp_ms, pose_index, world, low_visibility)
+      if image_recorder is not None and pose_index < len(image_poses):
+        image_recorder.write(frame_count, timestamp_ms, pose_index, image_poses[pose_index],
+                             low_visibility)
       if low_visibility:
         continue
       rotations = get_pose_rotations(world)
@@ -110,25 +117,30 @@ def process_video(model, video_path, output_dir=None, delegate=python.BaseOption
   folder.mkdir(parents=True, exist_ok=True)
   rotation_path = folder / f'{video_path.stem}_data.csv'
   landmark_path = get_landmark_csv_path(video_path, folder)
+  image_landmark_path = get_image_landmark_csv_path(video_path, folder)
 
   cap = cv2.VideoCapture(str(video_path))
   if not cap.isOpened():
     cap.release()
     raise OSError(f'Could not open video: {video_path}')
+  width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+  height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
   # A fresh detector per video: VIDEO mode needs timestamps to restart from zero.
   detector = create_detector(model, delegate, num_poses)
   rotation_recorder = PoseCsvRecorder(rotation_path)
   landmark_recorder = LandmarkCsvRecorder(landmark_path)
+  image_recorder = LandmarkCsvRecorder(image_landmark_path, scale=(width, height, width))
   try:
     summary = process_frames(read_video_frames(cap), detector,
-                             rotation_recorder, landmark_recorder)
+                             rotation_recorder, landmark_recorder, image_recorder)
   finally:
+    image_recorder.close()
     landmark_recorder.close()
     rotation_recorder.close()
     detector.close()
     cap.release()
   summary.update(video=str(video_path), rotation_csv=str(rotation_path),
-                 landmark_csv=str(landmark_path))
+                 landmark_csv=str(landmark_path), image_landmark_csv=str(image_landmark_path))
   return summary
 
 

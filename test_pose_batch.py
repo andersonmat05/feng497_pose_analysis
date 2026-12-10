@@ -106,6 +106,28 @@ class ProcessFramesTests(unittest.TestCase):
     self.assertTrue(is_low_visibility(pose))
 
 
+class ImageLandmarkTests(unittest.TestCase):
+  def test_image_landmarks_are_written_in_pixels_next_to_world_landmarks(self):
+    image_pose = [SimpleNamespace(x=0.5, y=0.25, z=-0.1, visibility=0.8)
+                  for _ in LANDMARK_NAMES]
+    results = [SimpleNamespace(pose_world_landmarks=[make_pose()], pose_landmarks=[image_pose])]
+    with tempfile.TemporaryDirectory() as folder:
+      paths = [Path(folder) / name for name in ('rot.csv', 'lm.csv', 'img.csv')]
+      rotations = PoseCsvRecorder(paths[0])
+      world = LandmarkCsvRecorder(paths[1])
+      image = LandmarkCsvRecorder(paths[2], scale=(1920, 1080, 1920))
+      process_frames(frames(1), FakeDetector(results), rotations, world, image)
+      for recorder in (rotations, world, image):
+        recorder.close()
+      with open(paths[2], newline='') as file:
+        (row,) = list(csv.DictReader(file))
+    self.assertAlmostEqual(float(row['nose_x']), 960.0)
+    self.assertAlmostEqual(float(row['nose_y']), 270.0)
+    self.assertAlmostEqual(float(row['nose_z']), -192.0)
+    self.assertAlmostEqual(float(row['nose_visibility']), 0.8)
+    self.assertEqual(row['pose_index'], '0')
+
+
 class CollectVideosTests(unittest.TestCase):
   def test_folder_is_expanded_to_sorted_videos_only(self):
     with tempfile.TemporaryDirectory() as folder:

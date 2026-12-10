@@ -4,9 +4,12 @@ from pathlib import Path
 
 import numpy as np
 
-from datasets import ui_prmd
+from types import SimpleNamespace
+
+from datasets import rehab24_6, ui_prmd
 from datasets.common import (INDEX, Skeleton, check_handedness, empty_frames,
                              load_landmark_csv, save_landmark_csv)
+from pose_io import LANDMARK_NAMES, LandmarkCsvRecorder
 from pose_processing import get_pose_rotations
 
 
@@ -278,3 +281,119 @@ class IrdsRealDataTests(unittest.TestCase):
     self.assertGreater(check_handedness(skeleton), 0.8)
     # Gesture 4 ("left abduction" in the paper) moves the subject's right arm.
     self.assertEqual(skeleton.meta['arm'], 'right')
+
+
+def mocap_pose(arms='t'):
+  """Synthetic REHAB24-6 mocap frame (1, 26, 4): metres, y up, subject's left +x, facing +z."""
+  left, up, forward = np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])
+  hips = np.array([0.2, 1.0, -0.3])
+  joints = {'Hips': hips, 'Spine': hips + 0.15 * up, 'Spine1': hips + 0.3 * up,
+            'Neck': hips + 0.5 * up, 'Head': hips + 0.6 * up, 'Head_end': hips + 0.75 * up}
+  for side, sign in (('Left', 1), ('Right', -1)):
+    shoulder = hips + 0.45 * up + 0.18 * sign * left
+    arm = {'t': sign * left, 'down': -up}[arms]
+    hip = hips + 0.1 * sign * left
+    joints.update({
+        f'{side}Shoulder': hips + 0.42 * up + 0.05 * sign * left,
+        f'{side}Arm': shoulder, f'{side}ForeArm': shoulder + 0.28 * arm,
+        f'{side}Hand': shoulder + 0.53 * arm, f'{side}Hand_end': shoulder + 0.62 * arm,
+        f'{side}UpLeg': hip, f'{side}Leg': hip - 0.45 * up, f'{side}Foot': hip - 0.9 * up,
+        f'{side}ToeBase': hip - 0.97 * up + 0.12 * forward,
+        f'{side}ToeBase_end': hip - 0.97 * up + 0.18 * forward})
+  return np.array([[*joints[name], 1.0] for name in rehab24_6.MOCAP_JOINTS])[None]
+
+
+SEGMENTATION_HEADER = ('video_id;repetition_number;exercise_id;person_id;first_frame;last_frame;'
+                       'cam17_orientation;mocap_erroneous;exercise_subtype;lights_on;'
+                       'extra_person_in_cam17;extra_person_in_cam18;correctness\n')
+
+
+class Rehab246Tests(unittest.TestCase):
+  def load(self, data):
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder) / 'PM_000-30fps.npy'
+      np.save(path, data)
+      return rehab24_6.load_mocap(path)
+
+  def test_t_pose_gives_zero_arm_rotations(self):
+    rotations = get_pose_rotations(self.load(mocap_pose('t')).landmarks(0))
+    for joint in ('l_sh', 'l_el', 'r_sh', 'r_el'):
+      for angle in rotations[joint][:3]:
+        self.assertAlmostEqual(angle, 0.0, places=4, msg=joint)
+
+  def test_axes_units_and_sides(self):
+    skeleton = self.load(mocap_pose('down'))
+    frame = skeleton.points[0]
+    self.assertLess(frame[INDEX['nose'], 1], frame[INDEX['left_hip'], 1])     # up is -y
+    np.testing.assert_allclose((frame[INDEX['left_hip']] + frame[INDEX['right_hip']]) / 2,
+                               0, atol=1e-9)
+    width = np.linalg.norm(frame[INDEX['left_shoulder']] - frame[INDEX['right_shoulder']])
+    self.assertAlmostEqual(width, 0.36)
+    self.assertGreater(check_handedness(skeleton), 0.99)
+    self.assertTrue(np.isnan(frame[INDEX['left_pinky']]).all())
+    self.assertEqual(skeleton.visibility[0, INDEX['left_pinky']], 0.0)
+
+  def test_wrong_array_shape_is_rejected(self):
+    with self.assertRaises(ValueError):
+      self.load(np.zeros((2, 22, 4)))
+
+  def test_segmentation_rows(self):
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder) / 'Segmentation.csv'
+      path.write_text(SEGMENTATION_HEADER +
+                      'PM_000;1;1;1;180;377;front;0;right arm;0;3;0;1\n'
+                      'PM_100;2;2;4;10;50;half-profile;1;left arm;1;0;2;0\n')
+      first, second = rehab24_6.read_segmentation(path)
+      self.assertEqual(len(rehab24_6.read_segmentation(path, exercise=1)), 1)
+    self.assertEqual((first.video_id, first.person, first.arm, first.correct),
+                     ('PM_000', 1, 'right', True))
+    self.assertEqual((first.view('Camera17'), first.view('Camera18')), ('front', 'side'))
+    self.assertEqual(first.frames(), slice(180, 378))
+    self.assertEqual(first.extra_person['Camera17'], 3)
+    self.assertEqual((second.arm, second.correct, second.mocap_erroneous), ('left', False, True))
+    self.assertEqual(second.view('Camera18'), 'half-profile')
+
+  def test_tallest_person_in_the_image_is_selected_per_frame(self):
+    def pose(value, top, bottom):
+      return [SimpleNamespace(x=value, y=y, z=0.0, visibility=0.9)
+              for y in np.linspace(top, bottom, len(LANDMARK_NAMES))]
+
+    with tempfile.TemporaryDirectory() as folder:
+      world_path, image_path = Path(folder) / 'world.csv', Path(folder) / 'image.csv'
+      world, image = LandmarkCsvRecorder(world_path), LandmarkCsvRecorder(image_path)
+      # Batch frames count from 1. Frame 1: a small and a tall person; 2: nobody; 3: one person.
+      for frame, poses in ((1, [(1.0, 100, 300), (2.0, 50, 650)]), (3, [(3.0, 0, 10)])):
+        for index, (value, top, bottom) in enumerate(poses):
+          world.write(frame, frame * 33, index, pose(value, 0.0, 0.5))
+          image.write(frame, frame * 33, index, pose(value, top, bottom))
+      world.close()
+      image.close()
+      world_skeleton, image_skeleton = rehab24_6.load_mediapipe(world_path, image_path, 4)
+    self.assertEqual(len(world_skeleton), 4)
+    self.assertEqual(world_skeleton.points[0, 0, 0], 2.0)
+    self.assertEqual(image_skeleton.points[0, -1, 1], 650.0)
+    self.assertTrue(np.isnan(world_skeleton.points[1]).all())
+    self.assertEqual(world_skeleton.points[2, 0, 0], 3.0)
+    self.assertTrue(np.isnan(world_skeleton.points[3]).all())
+    self.assertAlmostEqual(world_skeleton.visibility[2, 0], 0.9)
+
+
+REHAB_ROOT = Path(__file__).resolve().parent / 'data' / 'raw' / 'rehab24_6'
+
+
+@unittest.skipUnless((REHAB_ROOT / '3d_joints' / 'Ex1').exists(),
+                     'REHAB24-6 not downloaded to data/raw/rehab24_6')
+class Rehab246RealDataTests(unittest.TestCase):
+  def test_ex1_mocap_is_metres_and_moves_the_right_arm(self):
+    repetitions = [r for r in rehab24_6.read_segmentation(REHAB_ROOT / 'Segmentation.csv', 1)
+                   if r.video_id == 'PM_000']
+    skeleton = rehab24_6.load_mocap(rehab24_6.mocap_path(REHAB_ROOT, 1, 'PM_000'))
+    self.assertGreater(len(skeleton), max(r.last_frame for r in repetitions))
+    frame = skeleton.points[repetitions[0].first_frame]
+    width = np.linalg.norm(frame[INDEX['left_shoulder']] - frame[INDEX['right_shoulder']])
+    self.assertTrue(0.25 < width < 0.45, width)
+    self.assertGreater(check_handedness(skeleton, repetitions[0].first_frame), 0.9)
+    wrist_range = {side: np.ptp(skeleton.points[:, INDEX[f'{side}_wrist'], 1])
+                   for side in ('left', 'right')}
+    self.assertEqual({r.arm for r in repetitions}, {'right'})
+    self.assertGreater(wrist_range['right'], wrist_range['left'])

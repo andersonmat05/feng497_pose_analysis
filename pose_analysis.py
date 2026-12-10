@@ -265,7 +265,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
       nargs='+',
       metavar='VIDEO_OR_FOLDER',
       help='Process video files or folders without any window and write '
-      '<stem>_data.csv and <stem>_landmarks.csv for each video.')
+      '<stem>_data.csv, <stem>_landmarks.csv and <stem>_image_landmarks.csv '
+      'for each video.')
   parser.add_argument(
       '--output-dir',
       help='Folder for headless CSV output. Defaults to next to each video.',

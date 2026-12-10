@@ -109,6 +109,13 @@ def get_landmark_csv_path(video_path, output_dir=None):
   return folder / f'{video_path.stem}_landmarks.csv'
 
 
+def get_image_landmark_csv_path(video_path, output_dir=None):
+  """Return the image-landmark (pixel) CSV path for a video file."""
+  video_path = Path(video_path)
+  folder = Path(output_dir) if output_dir else video_path.parent
+  return folder / f'{video_path.stem}_image_landmarks.csv'
+
+
 def landmark_columns():
   columns = []
   for name in LANDMARK_NAMES:
@@ -117,9 +124,15 @@ def landmark_columns():
 
 
 class LandmarkCsvRecorder:
-  """Write raw MediaPipe world landmarks (metres, hip-centred) per frame and pose."""
+  """Write raw MediaPipe landmarks per frame and pose.
 
-  def __init__(self, path):
+  World landmarks are written as they are (metres, hip-centred). For image
+  landmarks pass ``scale=(width, height, width)`` to turn MediaPipe's
+  normalised coordinates into pixels (z uses the same scale as x).
+  """
+
+  def __init__(self, path, scale=(1.0, 1.0, 1.0)):
+    self.scale = tuple(float(value) for value in scale)
     self.file = open(path, mode='w', newline='')
     self.writer = csv.writer(self.file)
     self.writer.writerow(['frame', 'timestamp', 'pose_index', 'low_visibility',
@@ -131,8 +144,9 @@ class LandmarkCsvRecorder:
       raise ValueError(f'Expected {len(LANDMARK_NAMES)} landmarks, '
                        f'got {len(world_landmarks)}')
     row = [frame_count, timestamp_ms, pose_index, int(bool(low_visibility))]
+    sx, sy, sz = self.scale
     for landmark in world_landmarks:
-      row.extend(getattr(landmark, field) for field in LANDMARK_FIELDS)
+      row.extend((landmark.x * sx, landmark.y * sy, landmark.z * sz, landmark.visibility))
     self.writer.writerow(row)
 
   def close(self):
