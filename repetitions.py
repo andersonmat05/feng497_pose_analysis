@@ -26,6 +26,11 @@ from filters import OneEuroFilter, butterworth
 COUNTING_ONE_EURO = {'min_cutoff': 0.3, 'beta': 0.002}
 
 
+# Counter settings per exercise. Extension only reaches about 40–60°, and an
+# incomplete extension about half of that, so it needs lower thresholds.
+COUNTER_SETTINGS = {'extension': {'onset': 8.0, 'min_rom': 12.0, 'rest_margin': 6.0}}
+
+
 @dataclass(frozen=True)
 class Repetition:
   start: int          # first frame (inclusive)

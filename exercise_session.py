@@ -30,7 +30,7 @@ import numpy as np
 from datasets.common import NUM_LANDMARKS, Skeleton
 from features import TARGET_PEAK, UP, frame_features
 from personal import personal_rules, reference_from, relative_features
-from repetitions import LiveRepetitionCounter
+from repetitions import COUNTER_SETTINGS, LiveRepetitionCounter
 from scoring import Rules, evaluate
 
 MESSAGES = {
@@ -109,7 +109,7 @@ class ExerciseSession:
                else Rules.for_exercise(exercise))
     self.rules = rules
     self.messages = MESSAGES[language]
-    self.counter = LiveRepetitionCounter(fps)
+    self.counter = LiveRepetitionCounter(fps, **COUNTER_SETTINGS.get(exercise, {}))
     self.points = []                  # per frame (33, 3), NaN when not seen
     self.visibility = []
     self.results = []
