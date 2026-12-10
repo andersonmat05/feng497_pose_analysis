@@ -207,3 +207,74 @@ class UiPrmdRealDataTests(unittest.TestCase):
     width = np.linalg.norm(frame[INDEX['left_shoulder']] - frame[INDEX['right_shoulder']])
     self.assertTrue(0.25 < width < 0.45, width)
     self.assertGreater(check_handedness(skeleton), 0.8)
+
+
+from datasets import irds  # noqa: E402
+
+
+def irds_raw_line(frame, left_wrist_y=0.0, right_wrist_y=0.0, state='Tracked'):
+  """One RawData line of a subject facing the sensor (Kinect: subject's left is -x)."""
+  joints = {name: (0.0, 0.0, 2.5) for name in irds.KINECT_V2_JOINTS}
+  joints.update({
+      'ShoulderLeft': (-0.18, 0.5, 2.5), 'ShoulderRight': (0.18, 0.5, 2.5),
+      'ElbowLeft': (-0.2, 0.25, 2.5), 'ElbowRight': (0.2, 0.25, 2.5),
+      'WristLeft': (-0.2, left_wrist_y, 2.5), 'WristRight': (0.2, right_wrist_y, 2.5),
+      'HipLeft': (-0.1, 0.0, 2.5), 'HipRight': (0.1, 0.0, 2.5),
+      'AnkleLeft': (-0.1, -0.8, 2.5), 'AnkleRight': (0.1, -0.8, 2.5),
+      'FootLeft': (-0.1, -0.85, 2.35), 'FootRight': (0.1, -0.85, 2.35)})
+  tuples = ','.join(f'({name},{state},{x},{y},{z},100,100)'
+                    for name, (x, y, z) in joints.items())
+  return f'{frame},2,{frame * 33},{tuples}\n'
+
+
+class IrdsTests(unittest.TestCase):
+  def write_raw(self, folder, name, wrist_heights):
+    path = Path(folder) / 'RawData' / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('Version0.1\n' + ''.join(
+        irds_raw_line(i, right_wrist_y=y, state='Inferred' if i == 0 else 'Tracked')
+        for i, y in enumerate(wrist_heights)))
+    return path
+
+  def test_filename_fields_and_skeleton(self):
+    with tempfile.TemporaryDirectory() as folder:
+      self.write_raw(folder, '303_18_4_10_1_stand.txt', [0.0, 0.5, 1.0, 0.5])
+      (recording,) = irds.find_recordings(folder)
+      self.assertEqual((recording.subject, recording.gesture, recording.repetition,
+                        recording.position), (303, 4, 10, 'stand'))
+      self.assertTrue(recording.correct)
+      self.assertFalse(recording.patient)
+      skeleton = irds.load_recording(recording)
+    self.assertEqual(len(skeleton), 4)
+    self.assertEqual(skeleton.meta['arm'], 'right')
+    frame = skeleton.points[0]
+    self.assertGreater(frame[INDEX['left_shoulder'], 0], frame[INDEX['right_shoulder'], 0])
+    self.assertLess(frame[INDEX['left_shoulder'], 1], 0)           # up is -y
+    self.assertGreater(check_handedness(skeleton), 0.99)
+    self.assertEqual(skeleton.visibility[0, INDEX['left_shoulder']], 0.5)
+    self.assertEqual(skeleton.visibility[1, INDEX['left_shoulder']], 1.0)
+    self.assertTrue(np.isnan(skeleton.points[0, INDEX['left_pinky']]).all())
+
+  def test_bilateral_movement_is_reported_as_both(self):
+    points, visibility = empty_frames(3)
+    for side in ('left', 'right'):
+      points[:, INDEX[f'{side}_wrist'], 1] = [0.0, -0.5, -1.0]
+    self.assertEqual(irds.moving_arm(Skeleton(points, visibility, 30)), 'both')
+
+
+IRDS_ROOT = Path(__file__).resolve().parent / 'data' / 'raw' / 'irds'
+
+
+@unittest.skipUnless((IRDS_ROOT / 'SkeletonData' / 'RawData').exists(),
+                     'IRDS not downloaded to data/raw/irds')
+class IrdsRealDataTests(unittest.TestCase):
+  def test_real_file_is_metres_and_consistent(self):
+    (recording,) = [r for r in irds.find_recordings(IRDS_ROOT)
+                    if r.path.name == '303_18_4_10_1_stand.txt']
+    skeleton = irds.load_recording(recording)
+    frame = skeleton.points[0]
+    width = np.linalg.norm(frame[INDEX['left_shoulder']] - frame[INDEX['right_shoulder']])
+    self.assertTrue(0.25 < width < 0.45, width)
+    self.assertGreater(check_handedness(skeleton), 0.8)
+    # Gesture 4 ("left abduction" in the paper) moves the subject's right arm.
+    self.assertEqual(skeleton.meta['arm'], 'right')
