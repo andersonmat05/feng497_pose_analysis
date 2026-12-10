@@ -29,7 +29,7 @@ RULE_NAMES = ('target_peak', 'max_trunk_lean', 'max_elevation', 'min_elbow', 'mi
 # Each group: (title, exercise for the rules, row filter).
 DATASETS = {
     'ui_prmd': {
-        'title': 'UI-PRMD (Kinect v1, 10 sağlıklı denek)',
+        'title': 'UI-PRMD (Kinect v2, 10 sağlıklı denek)',
         # m10 scaption is not in the proposal; scored with the abduction rules as an extra.
         # m09 (rotation, optional E4) needs an angle Table 3 does not define.
         'groups': [
