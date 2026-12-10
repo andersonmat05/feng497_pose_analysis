@@ -58,6 +58,19 @@ class Skeleton:
             for (x, y, z), v in zip(self.points[frame], self.visibility[frame])]
 
 
+def drop_depth(skeleton):
+  """Copy of a skeleton with z set to 0: angles become those seen in the picture."""
+  points = skeleton.points.copy()
+  points[:, :, 2] = 0.0
+  return Skeleton(points, skeleton.visibility.copy(), skeleton.fps, dict(skeleton.meta))
+
+
+def slice_frames(skeleton, frames):
+  """The frames selected by a slice (or index array) as a new Skeleton."""
+  return Skeleton(skeleton.points[frames], skeleton.visibility[frames], skeleton.fps,
+                  dict(skeleton.meta))
+
+
 def empty_frames(frames):
   """Return NaN points and zero visibility for ``frames`` frames."""
   return (np.full((frames, NUM_LANDMARKS, 3), np.nan),

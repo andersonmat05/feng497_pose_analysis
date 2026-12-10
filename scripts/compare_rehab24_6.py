@@ -32,7 +32,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from datasets import rehab24_6  # noqa: E402
-from datasets.common import INDEX, Skeleton  # noqa: E402
+from datasets.common import INDEX, drop_depth, slice_frames  # noqa: E402
 from features import frame_features, repetition_features  # noqa: E402
 from scoring import (PLANE_SEARCH_SPACE, Rules, evaluate, leave_one_subject_out,  # noqa: E402
                      metrics)
@@ -81,18 +81,6 @@ def view_label(camera, view, depth=None, newline=False):
   return f'{name}\n({camera})' if newline else f'{name} ({camera})'
 
 
-def flatten(skeleton):
-  """Drop image depth so angles are those seen in the picture (pixels, y down)."""
-  points = skeleton.points.copy()
-  points[:, :, 2] = 0.0
-  return Skeleton(points, skeleton.visibility, skeleton.fps, dict(skeleton.meta))
-
-
-def segment(skeleton, frames):
-  return Skeleton(skeleton.points[frames], skeleton.visibility[frames], skeleton.fps,
-                  dict(skeleton.meta))
-
-
 def video_frame_count(path):
   cap = cv2.VideoCapture(str(path))
   try:
@@ -138,7 +126,7 @@ def analyse(root, mediapipe_dir):
       inside[rep.frames()] = True
       result['jitter'][('', '', 'mocap')].extend(
           np.abs(np.diff(reference[rep.arm]['theta'][rep.frames()])).tolist())
-      features = repetition_features(segment(mocap, rep.frames()), rep.arm, RULE_EXERCISE)
+      features = repetition_features(slice_frames(mocap, rep.frames()), rep.arm, RULE_EXERCISE)
       result['rows'].append(repetition_row(rep, '', '', 'mocap', 1.0, features))
 
     for camera in CAMERAS:
@@ -149,7 +137,7 @@ def analyse(root, mediapipe_dir):
         result['missing'].append(video.name)
         continue
       world, image = rehab24_6.load_mediapipe(world_csv, image_csv, total)
-      skeletons = {'3d': world, '2d': flatten(image)}
+      skeletons = {'3d': world, '2d': drop_depth(image)}
       estimates = {source: {side: frame_features(skeleton, side) for side in sides}
                    for source, skeleton in skeletons.items()}
       arm = reps[0].arm
@@ -184,7 +172,7 @@ def analyse(root, mediapipe_dir):
           references, values = result['lights'][(camera, view, source, rep.lights_on)]
           references.extend(reference[rep.arm]['theta'][frames].tolist())
           values.extend(estimates[source][rep.arm]['theta'][frames].tolist())
-          features = (repetition_features(segment(skeleton, frames), rep.arm, RULE_EXERCISE)
+          features = (repetition_features(slice_frames(skeleton, frames), rep.arm, RULE_EXERCISE)
                       if coverage >= MIN_COVERAGE else {})
           result['rows'].append(repetition_row(rep, camera, view, source, coverage, features))
   result['view_labels'] = {

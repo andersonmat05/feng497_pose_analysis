@@ -96,6 +96,26 @@ def frame_features(skeleton, side):
   }
 
 
+def arm_elevation(skeleton, side, arm_length=None):
+  """How high the wrist is, as an angle: 0° hanging down, 90° at shoulder height, 180° up.
+
+  Only the wrist's height relative to the shoulder (along UP) is used, divided
+  by the arm length, so the value does not depend on the direction the arm is
+  raised in. That keeps it stable in 2D when the arm points towards the camera,
+  where θ jumps. ``arm_length`` defaults to the 95th percentile of the
+  shoulder–wrist distance in the series (live use: measure it in the neutral pose).
+  Used to find repetitions, not as a clinical angle.
+  """
+  shoulder = _points(skeleton, f'{side}_shoulder')
+  wrist = _points(skeleton, f'{side}_wrist')
+  if arm_length is None:
+    lengths = np.linalg.norm(wrist - shoulder, axis=1)
+    arm_length = np.nanpercentile(lengths, 95) if np.isfinite(lengths).any() else np.nan
+  height = (wrist - shoulder) @ UP
+  with np.errstate(invalid='ignore'):
+    return np.degrees(np.arccos(np.clip(-height / arm_length, -1.0, 1.0)))
+
+
 def repetition_features(skeleton, side, exercise=None, neutral_frames=3,
                         onset_degrees=10.0, smoothing=5):
   """Summarise one repetition. ``side`` is the exercising arm ('left'/'right')."""

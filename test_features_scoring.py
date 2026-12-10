@@ -3,8 +3,8 @@ import unittest
 
 import numpy as np
 
-from datasets.common import INDEX, Skeleton, empty_frames
-from features import frame_features, repetition_features, symmetry_index
+from datasets.common import INDEX, Skeleton, drop_depth, empty_frames, slice_frames
+from features import arm_elevation, frame_features, repetition_features, symmetry_index
 from dataclasses import replace
 
 from scoring import (OFF, PLANE_SEARCH_SPACE, Rules, evaluate, leave_one_subject_out, metrics,
@@ -190,3 +190,25 @@ class PlaneOfElevationTests(unittest.TestCase):
     self.assertLess(default_score, 1.0)
     self.assertEqual(plane_score, 1.0)
     self.assertTrue(10.0 <= rules.max_plane_deviation < 35.0)
+
+
+class ArmElevationTests(unittest.TestCase):
+  def test_elevation_follows_wrist_height_in_any_plane(self):
+    for plane in (0.0, 60.0):
+      skeleton = abduction(150, plane=plane)
+      elevation = arm_elevation(skeleton, 'right')
+      self.assertAlmostEqual(float(elevation[0]), 0, delta=1)
+      self.assertAlmostEqual(float(np.nanmax(elevation)), 150, delta=1)
+
+  def test_elevation_in_2d_does_not_jump_when_the_arm_comes_forward(self):
+    flat = drop_depth(abduction(150, plane=80.0))
+    self.assertTrue(np.all(flat.points[:, :, 2] == 0))
+    elevation = arm_elevation(flat, 'right')
+    self.assertAlmostEqual(float(np.nanmax(elevation)), 150, delta=3)
+    self.assertLess(float(np.nanmax(np.abs(np.diff(elevation)))), 10)
+
+  def test_slice_frames_keeps_rate_and_selects_frames(self):
+    skeleton = abduction(90)
+    part = slice_frames(skeleton, slice(10, 20))
+    self.assertEqual(part.points.shape[0], 10)
+    self.assertEqual(part.fps, skeleton.fps)
