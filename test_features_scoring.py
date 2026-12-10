@@ -212,3 +212,17 @@ class ArmElevationTests(unittest.TestCase):
     part = slice_frames(skeleton, slice(10, 20))
     self.assertEqual(part.points.shape[0], 10)
     self.assertEqual(part.fps, skeleton.fps)
+
+
+class PerErrorMetricsTests(unittest.TestCase):
+  def test_each_error_type_is_scored_on_its_own(self):
+    from scoring import per_error_metrics
+    true_errors = [[], ['trunk_lean'], ['trunk_lean'], ['incomplete_range'], []]
+    found = [[], ['trunk_lean'], [], ['incomplete_range', 'trunk_lean'], []]
+    result = per_error_metrics(true_errors, found, ['trunk_lean', 'incomplete_range'])
+    lean = result['trunk_lean']
+    self.assertEqual((lean['tp'], lean['fn'], lean['fp'], lean['tn']), (1, 1, 1, 2))
+    self.assertEqual(result['incomplete_range']['recall'], 1.0)
+    self.assertEqual(result['incomplete_range']['precision'], 1.0)
+    with self.assertRaises(ValueError):
+      per_error_metrics([[]], [])

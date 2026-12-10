@@ -174,3 +174,24 @@ def leave_one_subject_out(feature_rows, labels, subjects, start, search_space=No
       if s == subject:
         predictions[i] = evaluate(feature_rows[i], rules)[0]
   return predictions, fold_rules
+
+
+def per_error_metrics(true_errors, found_errors, names=None):
+  """Detection quality for each error type separately (proposal: per-error kappa).
+
+  ``true_errors`` and ``found_errors`` hold, for each repetition, the error
+  types that were really present (e.g. the instruction given in a pilot
+  recording; empty for a correct repetition) and the ones ``evaluate``
+  reported. For each type, "positive" means the repetition has that error.
+  Returns {type: metrics dict as in ``metrics``}.
+  """
+  if len(true_errors) != len(found_errors):
+    raise ValueError('one entry per repetition is needed in both lists')
+  names = names or [name for name, _ in ERRORS]
+  result = {}
+  for name in names:
+    # metrics() treats False as the positive class ("incorrect").
+    has = [name not in set(errors) for errors in true_errors]
+    flagged = [name not in set(errors) for errors in found_errors]
+    result[name] = metrics(has, flagged)
+  return result
