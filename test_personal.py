@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from personal import (PERSONAL_SEARCH_SPACE, personal_rules, reference_from,
+from personal import (PERSONAL_SEARCH_SPACE, evaluate_personal, personal_rules, reference_from,
                       reference_from_target, relative_features)
 from scoring import evaluate, leave_one_subject_out
 
@@ -30,6 +30,14 @@ class PersonalReferenceTests(unittest.TestCase):
     self.assertEqual(evaluate(short, rules)[1], ['incomplete_range'])
     self.assertEqual(evaluate(leaning, rules)[1], ['trunk_lean'])
     self.assertEqual(evaluate(rushed, rules)[1], ['excessive_speed'])
+
+  def test_score_counts_the_range_against_the_personal_target(self):
+    reference = reference_from([rep(110)])
+    self.assertEqual(evaluate_personal(rep(105), reference), (True, [], 100.0))
+    correct, errors, score = evaluate_personal(rep(57.5, lean=15.0), reference)
+    self.assertFalse(correct)
+    self.assertEqual(errors, ['incomplete_range', 'trunk_lean'])
+    self.assertEqual(score, 40.5)                 # 100 × 57.5/95 − 20 for the lean
 
   def test_target_entered_by_the_therapist(self):
     reference = reference_from_target(120)

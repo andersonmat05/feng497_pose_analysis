@@ -93,3 +93,22 @@ PERSONAL_SEARCH_SPACE = {
 PERSONAL_PLANE_SEARCH_SPACE = {**PERSONAL_SEARCH_SPACE,
                                'max_plane_deviation': list(np.arange(5.0, 60.1, 2.5)) + [OFF]}
 assert set(PERSONAL_SEARCH_SPACE) == set(SEARCH_SPACE)
+
+
+def evaluate_personal(features, reference, rules=None):
+  """(correct, error types, score 0–100) of one repetition against the person's reference.
+
+  Like ``scoring.evaluate``, but the range part of the score is measured
+  against the person's own target (reference peak + tolerance), because the
+  relative thresholds cannot be divided by.
+  """
+  from scoring import evaluate
+  rules = rules or personal_rules()
+  correct, errors, _ = evaluate(relative_features(features, reference), rules)
+  target = reference['peak_angle'] + rules.target_peak
+  if math.isfinite(target) and target > 0 and math.isfinite(features['peak_angle']):
+    range_part = min(1.0, features['peak_angle'] / target)
+  else:
+    range_part = 1.0
+  compensation = sum(1 for error in errors if error != 'incomplete_range')
+  return correct, errors, round(max(0.0, 100.0 * range_part - 20.0 * compensation), 1)

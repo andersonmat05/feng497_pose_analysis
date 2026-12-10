@@ -29,7 +29,7 @@ import numpy as np
 
 from datasets.common import NUM_LANDMARKS, Skeleton
 from features import TARGET_PEAK, UP, frame_features
-from personal import personal_rules, reference_from, relative_features
+from personal import evaluate_personal, personal_rules, reference_from
 from repetitions import COUNTER_SETTINGS, LiveRepetitionCounter
 from scoring import Rules, evaluate
 
@@ -190,9 +190,10 @@ class ExerciseSession:
                                  f"{self.calibration_reps}"])
       self.results.append(result)
       return result
-    judged = (relative_features(features, self.reference) if self.reference is not None
-              else features)
-    correct, errors, score = evaluate(judged, self.rules)
+    if self.reference is not None:
+      correct, errors, score = evaluate_personal(features, self.reference, self.rules)
+    else:
+      correct, errors, score = evaluate(features, self.rules)
     messages = ([self.messages['correct']] if correct
                 else [self.messages[error] for error in errors if error in self.messages])
     result = RepetitionResult(len(self.results) + 1, repetition.start, repetition.end, correct,

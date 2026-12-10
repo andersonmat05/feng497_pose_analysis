@@ -69,7 +69,9 @@ def run(model: str,
         arm: str = 'right',
         calibration_reps: int = 3,
         target: Optional[float] = None,
-        ) -> None:
+        reference: Optional[dict] = None,
+        max_repetitions: Optional[int] = None,
+        ):
   """Detects the pose landmarks in a video file or webcam.
 
   Args:
@@ -83,6 +85,12 @@ def run(model: str,
       person's reference before the others are judged (0 = Table 3 rules).
     target: Target angle entered by the therapist (degrees); used with the
       Table 3 rules instead of calibration.
+    reference: A stored personal reference (from an earlier calibration);
+      used with the personal rules, no calibration repetitions.
+    max_repetitions: Stop after this many judged repetitions (one set).
+
+  Returns:
+    The ExerciseSession when ``exercise`` is given (results of the set), else None.
   """
   if not video_source:
     sg.popup_ok('No video source specified. Please select a video file or use webcam.')
@@ -159,13 +167,16 @@ def run(model: str,
 
   session = None
   last_result = None
+  stop_frame = None
   if exercise:
     from dataclasses import replace
     from exercise_session import ExerciseSession, draw_feedback, save_results
     from scoring import Rules
     fps = cap.get(cv2.CAP_PROP_FPS)
     fps = fps if math.isfinite(fps) and fps > 1 else 30.0
-    if target is not None:
+    if reference is not None:
+      session = ExerciseSession(exercise, arm, fps, reference=reference)
+    elif target is not None:
       session = ExerciseSession(exercise, arm, fps,
                                 rules=replace(Rules.for_exercise(exercise), target_peak=target))
     else:
@@ -241,11 +252,16 @@ def run(model: str,
       if feedback.finished is not None:
         last_result = feedback.finished
       annotated_image = draw_feedback(annotated_image, feedback, session, last_result)
+      if (max_repetitions and stop_frame is None and feedback.finished is not None
+          and session.summary()['judged'] >= max_repetitions):
+        stop_frame = frame_count + int(2 * session.fps)    # keep the last result on screen
 
     # Create one resizable preview for both video files and camera streams.
     if preview is None:
       preview = VideoPreview(annotated_image.shape[1], annotated_image.shape[0])
     if not preview.show(annotated_image):
+      break
+    if stop_frame is not None and frame_count >= stop_frame:
       break
 
   csv_recorder.close()
@@ -261,6 +277,7 @@ def run(model: str,
   if preview is not None:
     preview.close()
   detector.close()
+  return session
 
 
 def select_file() -> tuple[Optional[str], str]:
