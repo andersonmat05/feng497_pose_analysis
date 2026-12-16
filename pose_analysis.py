@@ -12,48 +12,27 @@ from mediapipe.tasks.python import vision
 from pose_io import (RECORDED_JOINTS, PoseCsvRecorder, create_pose_template_csv,
                      get_csv_path, get_pose_template_csv_path, load_pose_templates)
 from pose_processing import calculate_spine_rotations, draw_landmarks_on_image, get_pose_rotations
+from pose_session import PoseSession, show_session_summary
 from pose_view import VideoPreview
 
 MODEL_REPO = 'litert-community/MediaPipe-PoseLandmarker-Heavy'
 MODEL_FILENAME = 'pose_landmarker_heavy.task'
 
+always_write = True
 
-def match_pose_template(rotations, spine_rotations, templates):
-  """Return the best (pose_id, similarity) using wrapped angle distance."""
-  def finite_angle(angle_value):
-    if angle_value is None:
-      return None
-    try:
-      angle = float(angle_value)
-    except (TypeError, ValueError):
-      return None
-    return angle if math.isfinite(angle) else None
+def match_pose_template(rotations, spine_rotations, templates, *, live=False):
+  """Return a live assessment or the original (ID, normalized score) pair."""
+  from pose_matching import assess_pose, compare_sparse_templates
 
-  current_rotations = {}
-  for joint in RECORDED_JOINTS:
-    joint_rotations = rotations.get(joint, ())
-    for index, axis in enumerate(('yaw', 'pitch', 'roll')):
-      value = joint_rotations[index] if len(joint_rotations) > index else None
-      current_rotations[f'{joint}_{axis}'] = finite_angle(value)
-  for index, axis in enumerate(('yaw', 'pitch', 'roll')):
-    value = spine_rotations[index] if len(spine_rotations) > index else None
-    current_rotations[f'spine_{axis}'] = finite_angle(value)
+  if not live and not any(all(template['rotations'].get(f'{joint}_{axis}') is not None
+                              for joint in (*RECORDED_JOINTS, 'spine')
+                              for axis in ('yaw', 'pitch', 'roll')) for template in templates):
+    return compare_sparse_templates(rotations, spine_rotations, templates)
+  result = assess_pose(rotations, spine_rotations, templates)
+  if live or result is None:
+    return result
+  return result.pose_id, result.score / 100
 
-  best_match = None
-  for template in templates:
-    differences = []
-    for column, current_angle in current_rotations.items():
-      template_angle = finite_angle(template['rotations'].get(column))
-      if current_angle is None or template_angle is None:
-        continue
-      difference = abs((current_angle - template_angle + 180) % 360 - 180)
-      differences.append(difference / 180)
-    if not differences:
-      continue
-    similarity = 1 - sum(differences) / len(differences)
-    if best_match is None or similarity > best_match[1]:
-      best_match = (template['pose_id'], similarity)
-  return best_match
 
 DELEGATES = {
     'cpu': python.BaseOptions.Delegate.CPU,
@@ -143,7 +122,10 @@ def run(model: str,
     detector.close()
     sg.popup_ok(f"Unable to read pose templates:\n{pose_template_path}\n\n{e}")
     return
-  pose_template_names = {template['pose_id']: template['name'] for template in pose_templates}
+  pose_template_names = {template['pose_id']: template['name'].strip()
+                         for template in pose_templates}
+  pose_templates_by_id = {template['pose_id']: template for template in pose_templates}
+  session = PoseSession(pose_templates)
 
   frame_count = 0
   last_timestamp_ms = -1
@@ -176,6 +158,9 @@ def run(model: str,
     pose_rotations = []
     pose_matches = []
     pose_names = []
+    pose_cues = []
+    matched_templates = []
+    assessments = []
     if detection_result.pose_world_landmarks:
       for landmarks_res in detection_result.pose_world_landmarks:
             rotations = get_pose_rotations(landmarks_res)
@@ -184,26 +169,44 @@ def run(model: str,
             # Check torso and arm landmarks, skipping hands to avoid over-sensitivity
             visibility_check_landmarks = [landmarks_res[idx]
                                            for idx in (11, 12, 13, 14, 15, 16, 23, 24)]
-            low_vis_count = sum(1 for lm in visibility_check_landmarks if lm.visibility < 0.5)
+            low_vis_count = sum(1 for lm in visibility_check_landmarks if not 0.5 <= lm.visibility <= 1.0)
             pose_low_visibility = low_vis_count >= 2
             low_visibility = low_visibility or pose_low_visibility
             spine_rotations = calculate_spine_rotations(landmarks_res)
             if min(landmarks_res[idx].visibility for idx in (11, 12, 23, 24)) < 0.5:
                 spine_rotations = (None, None, None, None)
-            if not pose_low_visibility:
+            if not pose_low_visibility or always_write:
                 csv_recorder.write(frame_count, timestamp_ms, rotations, spine_rotations)
-                pose_match = match_pose_template(rotations, spine_rotations, pose_templates)
+            assessment = (match_pose_template(rotations, spine_rotations, pose_templates, live=True)
+                          if low_vis_count == 0 else None)
+            assessments.append(assessment)
+            if assessment:
+                pose_matches.append((assessment.pose_id, assessment.score / 100))
+                pose_names.append(pose_template_names[assessment.pose_id])
+                pose_cues.append(assessment.cue if pose_names[-1] else '')
+                matched_templates.append(pose_templates_by_id[assessment.pose_id])
             else:
-                pose_match = None
-            pose_matches.append(pose_match)
-            pose_names.append(pose_template_names.get(pose_match[0], '') if pose_match else '')
+                pose_matches.append(None)
+                pose_names.append('')
+                matched_templates.append(None)
+                if low_vis_count:
+                    pose_cues.append('Keep shoulders, arms and hips in view')
+                elif not pose_templates:
+                    pose_cues.append('No pose templates loaded')
+                else:
+                    pose_cues.append('No clear pose match')
     else:
         # No pose detected is also a form of low visibility/quality
         low_visibility = True
 
+    # MediaPipe is configured for one person. Do not mix multiple people's
+    # poses into a single sequence if a detector returns more than one.
+    session.observe(assessments[0] if len(assessments) == 1 else None)
+
     # STEP 5: Process the detection result. Visualize it.
     annotated_image = draw_landmarks_on_image(rgb_frame, detection_result, pose_rotations,
-                                              low_visibility, pose_matches, pose_names)
+                                              low_visibility, pose_matches, pose_names, pose_cues,
+                                              matched_templates)
 
     # Create one resizable preview for both video files and camera streams.
     if preview is None:
@@ -216,6 +219,7 @@ def run(model: str,
   if preview is not None:
     preview.close()
   detector.close()
+  show_session_summary(session, sg)
 
 
 def select_file() -> tuple[Optional[str], str]:

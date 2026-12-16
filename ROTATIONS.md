@@ -40,4 +40,18 @@ The detection-result CSV records `frame` and `timestamp`, followed by the four s
 
 A separate pose-label template uses `pose_id` and `name` in place of `frame` and `timestamp`, followed by the same rotation columns. `pose_analysis.py` reads `pose_templates.csv` once at startup; if it does not exist, a header-only file is created for manual labels.
 
-For each visible detected pose, the closest template is selected using the mean absolute wrapped difference across matching finite rotation values. Similarity is `1 - mean(angle_difference / 180)`, where wrapped differences are in the `0` to `180` degree range, so scores are floats from `0.0` to `1.0`. The best template ID and score are shown with the pose annotations; unavailable angles are omitted from that comparison.
+## Live pose feedback
+
+The matcher requires visible shoulders, elbows, wrists and hips and complete, finite arm and torso rotations. Incomplete CSV rows remain usable for offline angle comparisons. Give each pose a distinct arm position. A template with a blank name is a rest pose.
+
+Recognition compares 3D upper-arm directions in the torso frame and forearm directions relative to each upper arm. Finger-derived forearm roll has a weight of 0.15. A candidate must be within 32 degrees RMS across the four bones and within 60 degrees on each. Different pose IDs within 2 degrees of the best RMS are ambiguous. Uncertain frames receive no grade.
+
+Form starts at 100. Each arm segment can lose 15 points, torso lean 25 and shoulder turn relative to the pelvis 15. Deductions increase linearly from zero to the cap over 6 to 51 degrees for arm errors, 7 to 30 for lean and 10 to 45 for turn. The largest deduction determines the coaching cue. References within 10 degrees of upright use vertical as the lean target. Other poses retain their recorded incline. Keep the camera level.
+
+These are heuristic thresholds. The shoulder and hip midpoints estimate overall torso alignment. They cannot reveal curvature along the spine or establish whether an exercise is medically safe.
+
+## Guide and exercise results
+
+The blue dashed skeleton in the 3D inset reconstructs the matched template from its rotations. It uses the detected person's torso, shoulder and arm lengths and anchors the guide at the hip midpoint. The guide contains the torso and arms because the templates do not record leg or hand positions. It is hidden when no reliable match is available.
+
+A recognized rest pose enables one repetition. The next recognized named pose starts that repetition. A different named pose does not start another repetition until rest is recognized again. Unrecognized frames do not count as rest. Each repetition's score is the mean of its recognized frames. The results window shows the average of each template's repetitions and a general score averaged across all repetitions, with each repetition weighted equally. Poses observed before the first recognized rest are not counted. Multiple detected people are not combined into the session counter.

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from pose_io import (PoseCsvRecorder, create_pose_template_csv, get_csv_path,
                      get_pose_template_csv_path, load_pose_templates,
                      RECORDED_JOINTS)
+from pose_session import PoseSession
 
 
 @lru_cache(maxsize=None)
@@ -21,6 +22,11 @@ def _source_tree(source):
 
 
 def load_function(name, namespace, source='pose_processing.py'):
+    if name == 'run' and source == 'pose_analysis.py':
+        namespace.setdefault('PoseSession', PoseSession)
+        namespace.setdefault('show_session_summary', Mock())
+        namespace.setdefault('sg', Mock())
+        namespace.setdefault('always_write', False)
     tree = _source_tree(source)
     function = deepcopy(next(node for node in tree.body
                              if isinstance(node, ast.FunctionDef) and node.name == name))
@@ -714,8 +720,9 @@ class WorldLandmarkTests(unittest.TestCase):
                          PoseCsvRecorder=PoseCsvRecorder, get_csv_path=get_csv_path,
                          get_pose_template_csv_path=Mock(return_value='pose_templates.csv'),
                          create_pose_template_csv=Mock(),
-                         load_pose_templates=Mock(return_value=[]),
-                         match_pose_template=Mock(return_value=('pose-a', 0.83)),
+                         load_pose_templates=Mock(return_value=[{'pose_id': 'pose-a', 'name': 'Pose A'}]),
+                         match_pose_template=Mock(return_value=SimpleNamespace(
+                             pose_id='pose-a', score=83, cue='Raise your left arm')),
                          mp=SimpleNamespace(Image=Mock(), ImageFormat=SimpleNamespace(SRGB=1)),
                          get_pose_rotations=rotations,
                          calculate_spine_rotations=lambda pose: (
@@ -748,9 +755,14 @@ class WorldLandmarkTests(unittest.TestCase):
         self.assertIs(draw_calls[0].args[1], result)
         self.assertEqual(draw_calls[0].args[2], calculated_rotations)
         self.assertFalse(draw_calls[0].args[3])
-        self.assertEqual(draw_calls[0].args[4], [('pose-a', 0.83), ('pose-a', 0.83)])
+        self.assertEqual(draw_calls[0].args[4], [('pose-a', 0.83), None])
+        self.assertEqual(draw_calls[0].args[5], ['Pose A', ''])
+        self.assertEqual(draw_calls[0].args[6], ['Raise your left arm',
+                                                'Keep shoulders, arms and hips in view'])
+        self.assertEqual(draw_calls[0].args[7],
+                         [{'pose_id': 'pose-a', 'name': 'Pose A'}, None])
         namespace['load_pose_templates'].assert_called_once_with('pose_templates.csv')
-        namespace['match_pose_template'].assert_called()
+        namespace['match_pose_template'].assert_called_once()
         self.assertEqual(len(preview.frames), 1)
         self.assertTrue(preview.closed)
 

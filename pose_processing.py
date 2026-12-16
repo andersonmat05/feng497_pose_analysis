@@ -144,8 +144,8 @@ def draw_bone(img, start, end, basis):
       cv2.line(img, rings[0][i], rings[1][i], (0, 255, 0), 1, cv2.LINE_AA)
 
 
-def draw_world_skeleton(img, world_landmarks):
-  """Draw a confidence-colored 3D pose in a fixed-angle top-right inset."""
+def draw_world_skeleton(img, world_landmarks, guide_points=None):
+  """Draw the detected pose and an optional template in the 3D inset."""
   height, width = img.shape[:2]
   points = {}
   confidences = {}
@@ -230,6 +230,31 @@ def draw_world_skeleton(img, world_landmarks):
     color = (int(round(255 * (1 - confidence))), int(round(255 * confidence)), 0)
     cv2.line(img, pixels[start], pixels[end], color, line_thickness, cv2.LINE_AA)
 
+  if guide_points:
+    def guide_pixel(point):
+      x, y, z = point - origin
+      camera_x = cos_yaw * x - sin_yaw * z
+      camera_depth = sin_yaw * x + cos_yaw * z
+      camera_y = cos_pitch * y - sin_pitch * camera_depth
+      return (int(round(center_x + camera_x * scale)),
+              int(round(center_y + camera_y * scale)))
+
+    guide_pixels = {index: guide_pixel(point) for index, point in guide_points.items()}
+    # Dashed blue segments let the confidence-colored pose remain visible.
+    for start, end in _POSE_CONNECTIONS:
+      if start not in guide_pixels or end not in guide_pixels:
+        continue
+      a, b = np.array(guide_pixels[start]), np.array(guide_pixels[end])
+      length = float(np.linalg.norm(b - a))
+      dash = max(3, 5 * line_thickness)
+      if length < 1:
+        continue
+      for offset in range(0, int(length) + 1, dash * 2):
+        p = a + (b - a) * (offset / length)
+        q = a + (b - a) * (min(offset + dash, length) / length)
+        cv2.line(img, tuple(np.rint(p).astype(int)), tuple(np.rint(q).astype(int)),
+                 (0, 0, 255), max(1, line_thickness), cv2.LINE_AA)
+
   radius = max(1, int(round(min(width, height) / 320)))
   for index, pixel in pixels.items():
     confidence = confidences[index]
@@ -293,6 +318,63 @@ def calculate_spine_rotations(world):
         return (*angles, torso_basis)
     except (AttributeError, IndexError, TypeError, ValueError, np.linalg.LinAlgError):
         return unavailable
+
+
+def template_skeleton(world, template):
+    """Reconstruct template torso and arms using the person's bone lengths."""
+    def matrix(joint):
+        angles = [float(template['rotations'][f'{joint}_{axis}'])
+                  for axis in ('yaw', 'pitch', 'roll')]
+        if not all(math.isfinite(angle) for angle in angles):
+            raise ValueError('Invalid template rotation')
+        yaw, pitch, roll = np.radians(angles)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cr, sr = math.cos(roll), math.sin(roll)
+        rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
+        rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
+        ry = np.array([[cr, 0, sr], [0, 1, 0], [-sr, 0, cr]])
+        return rz @ rx @ ry
+
+    try:
+        points = {i: np.array([world[i].x, world[i].y, world[i].z], dtype=float)
+                  for i in (11, 12, 13, 14, 15, 16, 23, 24)}
+        if not all(np.isfinite(point).all() for point in points.values()):
+            return None
+        hip_mid = (points[23] + points[24]) / 2
+        shoulder_mid = (points[11] + points[12]) / 2
+        torso_length = np.linalg.norm(shoulder_mid - hip_mid)
+        shoulder_width = np.linalg.norm(points[11] - points[12])
+        up = np.array([0.0, 1.0, 0.0])
+        hip_axis = points[23] - points[24]
+        pelvis_x = _unit_vector(hip_axis - np.dot(hip_axis, up) * up)
+        if pelvis_x is None or min(torso_length, shoulder_width) < 1e-6:
+            return None
+        pelvis_z = _unit_vector(np.cross(pelvis_x, up))
+        if pelvis_z is None:
+            return None
+        pelvis = np.column_stack((pelvis_x, up, pelvis_z))
+        torso = pelvis @ matrix('spine')
+        target_mid = hip_mid + torso[:, 1] * torso_length
+        guide = {23: points[23], 24: points[24],
+                 11: target_mid + torso[:, 0] * shoulder_width / 2,
+                 12: target_mid - torso[:, 0] * shoulder_width / 2}
+        for side, shoulder, elbow, wrist, sign in (
+                ('l', 11, 13, 15, 1), ('r', 12, 14, 16, -1)):
+            upper_length = np.linalg.norm(points[elbow] - points[shoulder])
+            lower_length = np.linalg.norm(points[wrist] - points[elbow])
+            if min(upper_length, lower_length) < 1e-6:
+                return None
+            rest = np.column_stack((sign * np.array([0, 0, 1]),
+                                    sign * np.array([1, 0, 0]),
+                                    np.array([0, 1, 0])))
+            upper = torso @ matrix(f'{side}_sh') @ rest
+            guide[elbow] = guide[shoulder] + upper[:, 1] * upper_length
+            lower = upper @ matrix(f'{side}_el')
+            guide[wrist] = guide[elbow] + lower[:, 1] * lower_length
+        return guide
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def calculate_spine_twist(world):
@@ -383,7 +465,8 @@ def get_pose_rotations(pose_world_landmarks):
 
 
 def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_visibility=False,
-                            pose_matches=None, pose_names=None):
+                            pose_matches=None, pose_names=None, pose_cues=None,
+                            pose_templates=None):
   pose_landmarks_list = detection_result.pose_landmarks
   pose_world_landmarks_list = detection_result.pose_world_landmarks
   annotated_image = np.copy(rgb_image)
@@ -412,7 +495,12 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
     pose_prefix = f'POSE {i + 1} | ' if len(pose_landmarks_list) > 1 else ''
 
     height, width, _ = annotated_image.shape
-    draw_world_skeleton(annotated_image, pose_world_landmarks)
+    template = pose_templates[i] if pose_templates and i < len(pose_templates) else None
+    guide = template_skeleton(pose_world_landmarks, template) if template else None
+    if guide is None:
+      draw_world_skeleton(annotated_image, pose_world_landmarks)
+    else:
+      draw_world_skeleton(annotated_image, pose_world_landmarks, guide)
 
     # Draw specific landmarks
     for idx in landmarks:
@@ -470,7 +558,7 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
       rotation_labels.append(
           f'{pose_prefix}SPINE ({spine_visibility:.2f}) {spine_text}')
 
-    if pose_matches and i < len(pose_matches) and pose_matches[i] is not None:
+    if not pose_cues and pose_matches and i < len(pose_matches) and pose_matches[i] is not None:
       pose_id, similarity = pose_matches[i]
       rotation_labels.append(f'{pose_prefix}MATCH ID:{pose_id} SIM:{similarity:.2f}')
 
@@ -486,24 +574,33 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
     outline_thickness = thickness + max(2, int(round(4 * resolution_scale)))
     for index, label in enumerate(rotation_labels):
       position = (margin, margin + int((index + 1) * line_spacing))
-      shadow_position = (position[0], position[1] + max(1, int(round(1 * resolution_scale))))
-      cv2.putText(annotated_image, label, shadow_position, cv2.FONT_HERSHEY_SCRIPT_SIMPLEX,
-                  font_scale, (0, 0, 0), outline_thickness, cv2.LINE_AA)
-      cv2.putText(annotated_image, label, position, cv2.FONT_HERSHEY_SCRIPT_SIMPLEX,
-                  font_scale, (255, 255, 0), thickness, cv2.LINE_AA)
+      cv2.putText(annotated_image, label, position, font, font_scale,
+                  (0, 0, 0), outline_thickness, cv2.LINE_AA)
+      cv2.putText(annotated_image, label, position, font, font_scale,
+                  (255, 255, 255), thickness, cv2.LINE_AA)
 
-  status_text_y = int(90 * resolution_scale)
-  for name in pose_names or ():
-    if not name:
-      continue
-    name = str(name)
-    name_font_scale = min(0.8 * resolution_scale,
-                          max(0.1, width / (len(name) * 12)))
-    text_size = cv2.getTextSize(name, font, name_font_scale, thickness)[0]
-    text_x = (width - text_size[0]) // 2
-    cv2.putText(annotated_image, name, (text_x, status_text_y), font, name_font_scale,
-                (0, 255, 255), thickness, cv2.LINE_AA)
-    status_text_y += max(int(40 * resolution_scale),
-                         text_size[1] + int(10 * resolution_scale))
+  # Keep coaching separate from the diagnostic angles at the top of the frame.
+  lines = []
+  for i, name in enumerate(pose_names or ()):
+    prefix = f'Person {i + 1}  ' if len(pose_names) > 1 else ''
+    if name:
+      match = pose_matches[i] if pose_matches and i < len(pose_matches) else None
+      score = f'   {match[1] * 100:.0f}/100' if match else ''
+      lines.append((f'{prefix}{name}{score}', 0.85))
+    if pose_cues and i < len(pose_cues) and pose_cues[i]:
+      lines.append(((prefix if not name else '') + pose_cues[i], 0.6))
+
+  if lines:
+    spacing = min(round(38 * resolution_scale), height // (2 * len(lines)))
+    top = height - spacing * len(lines)
+    cv2.rectangle(annotated_image, (0, top), (width, height), (16, 24, 32), -1)
+    for index, (text, size) in enumerate(lines):
+      scale = min(size * resolution_scale, spacing / 42)
+      text_width = cv2.getTextSize(text, font, scale, thickness)[0][0]
+      scale *= min(1, width * 0.94 / max(1, text_width))
+      w, h = cv2.getTextSize(text, font, scale, thickness)[0]
+      position = ((width - w) // 2, top + index * spacing + (spacing + h) // 2)
+      color = (100, 235, 210) if size > 0.6 else (255, 255, 255)
+      cv2.putText(annotated_image, text, position, font, scale, color, thickness, cv2.LINE_AA)
 
   return annotated_image
