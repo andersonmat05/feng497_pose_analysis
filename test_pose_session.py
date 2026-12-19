@@ -49,9 +49,9 @@ class SessionTests(unittest.TestCase):
         sg = Mock()
         show_session_summary(self.session, sg)
         self.assertEqual(sg.Table.call_args.kwargs['values'],
-                         [['Arm', 1, '80.0'], ['Leg', 0, '--']])
+                         [['Arm', 1, '80.0'], ['Leg', 0, '-']])
         self.assertEqual(sg.Table.call_args.kwargs['headings'],
-                         ['Pose', 'Repetitions', 'Average score'])
+                         ['Exercise', 'Repetitions', 'Score'])
         self.assertTrue(any('80.0/100' in str(call.args) for call in sg.Text.call_args_list))
         sg.Window.return_value.read.assert_called_once()
         sg.Window.return_value.close.assert_called_once()
