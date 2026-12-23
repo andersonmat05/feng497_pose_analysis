@@ -28,6 +28,14 @@ def load_function(name, namespace, source='pose_processing.py'):
         namespace.setdefault('sg', Mock())
         namespace.setdefault('_load_ui', lambda: (namespace['sg'], namespace.get('VideoPreview')))
         namespace.setdefault('always_write', False)
+        namespace.setdefault(
+            '_keep_first_pose',
+            load_function('_keep_first_pose', {}, source='pose_analysis.py'))
+        namespace.setdefault(
+            '_reuse_missing_arm_landmarks',
+            load_function('_reuse_missing_arm_landmarks',
+                          {'copy': __import__('copy'), 'math': math},
+                          source='pose_analysis.py'))
     tree = _source_tree(source)
     function = deepcopy(next(node for node in tree.body
                              if isinstance(node, ast.FunctionDef) and node.name == name))
@@ -635,6 +643,26 @@ class SpineRotationTests(unittest.TestCase):
         self.assertEqual(self.calculate(self.world), (None, None, None, None))
 
 
+class SinglePersonDetectionTests(unittest.TestCase):
+    def test_keep_first_pose_trims_every_person_specific_output(self):
+        first_landmarks = landmarks(1.0, 1.0)
+        first_world_landmarks = landmarks(2.0, 1.0)
+        first_mask = object()
+        result = SimpleNamespace(
+            pose_landmarks=[first_landmarks, landmarks(3.0, 1.0)],
+            pose_world_landmarks=[first_world_landmarks, landmarks(4.0, 1.0)],
+            segmentation_masks=[first_mask, object()])
+        keep_first_pose = load_function('_keep_first_pose', {}, source='pose_analysis.py')
+
+        self.assertIs(keep_first_pose(result), result)
+        self.assertEqual(len(result.pose_landmarks), 1)
+        self.assertEqual(len(result.pose_world_landmarks), 1)
+        self.assertEqual(len(result.segmentation_masks), 1)
+        self.assertIs(result.pose_landmarks[0], first_landmarks)
+        self.assertIs(result.pose_world_landmarks[0], first_world_landmarks)
+        self.assertIs(result.segmentation_masks[0], first_mask)
+
+
 class TimestampTests(unittest.TestCase):
     def test_video_and_camera_timestamps_increase_and_match_recording(self):
         video_with_extension = Path('folder with spaces') / 'practice.session.v2.mp4'
@@ -681,6 +709,8 @@ class TimestampTests(unittest.TestCase):
                     run('model', source)
                 open_file.assert_called_once_with(csv_path, mode='w', newline='')
                 create_template.assert_called_once_with(template_path)
+                vision.PoseLandmarkerOptions.assert_called_once()
+                self.assertEqual(vision.PoseLandmarkerOptions.call_args.kwargs['num_poses'], 1)
                 self.assertEqual([call.args[1] for call in detector.detect_for_video.call_args_list], expected)
                 self.assertEqual(len(preview.frames), len(expected))
                 self.assertTrue(preview.closed)
@@ -734,35 +764,39 @@ class WorldLandmarkTests(unittest.TestCase):
         run = load_function('run', namespace, source='pose_analysis.py')
         with patch('builtins.open', return_value=output):
             run('model', 'video')
+        self.assertEqual(rotations.call_count, 1)
+        self.assertEqual(len(result.pose_landmarks), 1)
+        self.assertEqual(len(result.pose_world_landmarks), 1)
         rows = list(csv.reader(io.StringIO(output.getvalue())))
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 2)
         header = rows[0]
         expected_rotations = [f'{joint}_{axis}'
                               for joint in ('l_sh', 'l_el', 'r_sh', 'r_el', 'spine')
                               for axis in ('yaw', 'pitch', 'roll')]
         self.assertEqual(header, ['frame', 'timestamp', *expected_rotations])
-        self.assertEqual([int(row[0]) for row in rows[1:]], [1, 1])
-        self.assertEqual([int(row[1]) for row in rows[1:]], [10, 10])
+        self.assertEqual([int(row[0]) for row in rows[1:]], [1])
+        self.assertEqual([int(row[1]) for row in rows[1:]], [10])
         self.assertTrue(all(len(row) == len(header) for row in rows[1:]))
-        self.assertEqual([float(row[header.index('l_sh_yaw')]) for row in rows[1:]], [1.0, 2.0])
+        self.assertEqual([float(row[header.index('l_sh_yaw')]) for row in rows[1:]], [1.0])
         for column, values in (
-            ('spine_yaw', ['1.0', '']),
-            ('spine_pitch', ['11.0', '']),
-            ('spine_roll', ['21.0', '']),
+            ('spine_yaw', ['1.0']),
+            ('spine_pitch', ['11.0']),
+            ('spine_roll', ['21.0']),
         ):
             self.assertEqual([row[header.index(column)] for row in rows[1:]], values)
-        self.assertEqual(rotations.call_args_list, [unittest.mock.call(pose) for pose in world_poses])
+
+
+        self.assertEqual(rotations.call_args_list,
+                         [unittest.mock.call(world_poses[0])])
         draw_calls = namespace['draw_landmarks_on_image'].call_args_list
         self.assertEqual(len(draw_calls), 1)
         self.assertIs(draw_calls[0].args[1], result)
-        self.assertEqual(draw_calls[0].args[2], calculated_rotations)
+        self.assertEqual(draw_calls[0].args[2], [calculated_rotations[0]])
         self.assertFalse(draw_calls[0].args[3])
-        self.assertEqual(draw_calls[0].args[4], [('pose-a', 0.83), None])
-        self.assertEqual(draw_calls[0].args[5], ['Pose A', ''])
-        self.assertEqual(draw_calls[0].args[6], ['Raise your left arm',
-                                                'Keep shoulders, arms and hips in view'])
-        self.assertEqual(draw_calls[0].args[7],
-                         [{'pose_id': 'pose-a', 'name': 'Pose A'}, None])
+        self.assertEqual(draw_calls[0].args[4], [('pose-a', 0.83)])
+        self.assertEqual(draw_calls[0].args[5], ['Pose A'])
+        self.assertEqual(draw_calls[0].args[6], ['Raise your left arm'])
+        self.assertEqual(draw_calls[0].args[7], [{'pose_id': 'pose-a', 'name': 'Pose A'}])
         namespace['load_pose_templates'].assert_called_once_with('pose_templates.csv')
         namespace['match_pose_template'].assert_called_once()
         self.assertEqual(len(preview.frames), 1)
@@ -844,6 +878,25 @@ class WorldLandmarkTests(unittest.TestCase):
         rotations = {joint: (0, 0, 0, None) for joint in ('l_sh', 'l_el', 'r_sh', 'r_el')}
         draw(SimpleNamespace(shape=(100, 100, 3)), result, [rotations])
         self.assertFalse(any('SPINE ' in call.args[1] for call in cv2.putText.call_args_list))
+
+
+class SinglePersonDetectionTests(unittest.TestCase):
+    def test_extra_person_results_are_trimmed_together(self):
+        first_landmarks = landmarks(0.1, 0.9)
+        first_world = landmarks(1.0, 0.9)
+        first_mask = object()
+        result = SimpleNamespace(
+            pose_landmarks=[first_landmarks, landmarks(0.2, 0.9)],
+            pose_world_landmarks=[first_world, landmarks(2.0, 0.9)],
+            segmentation_masks=[first_mask, object()])
+
+        keep_first_pose = load_function('_keep_first_pose', {}, source='pose_analysis.py')
+        keep_first_pose(result)
+
+        self.assertEqual(result.pose_landmarks, [first_landmarks])
+        self.assertEqual(result.pose_world_landmarks, [first_world])
+        self.assertEqual(result.segmentation_masks, [first_mask])
+
 
 class WorldSkeletonInsetTests(unittest.TestCase):
     @staticmethod
@@ -1066,19 +1119,16 @@ class RotationLabelTests(unittest.TestCase):
                      if call.args[5] == (255, 255, 255)]
         return labels, positions, cv2.putText.call_args_list
 
-    def test_labels_are_ordered_at_top_left_and_distinguish_poses(self):
+    def test_labels_are_ordered_at_top_left_for_only_the_first_pose(self):
         labels, positions, calls = self.render(pose_count=2)
-        self.assertEqual(len(labels), 10)
-        self.assertTrue(labels[0].startswith('POSE 1 | L SHOULDER (0.80) Y:1.0 P:2.0 R:3.0'))
-        self.assertTrue(labels[4].startswith(
-            'POSE 1 | SPINE (0.80) Y:10.0 P:20.0 R:30.0'))
-        self.assertTrue(labels[5].startswith('POSE 2 | L SHOULDER (0.60) Y:2.0 P:2.0 R:3.0'))
-        self.assertTrue(labels[9].startswith(
-            'POSE 2 | SPINE (0.60) Y:20.0 P:40.0 R:60.0'))
+        self.assertEqual(len(labels), 5)
+        self.assertTrue(labels[0].startswith('L SHOULDER (0.80) Y:1.0 P:2.0 R:3.0'))
+        self.assertTrue(labels[4].startswith('SPINE (0.80) Y:10.0 P:20.0 R:30.0'))
+        self.assertFalse(any('POSE 2' in label for label in labels))
         self.assertTrue(all(0 <= x < 50 and 0 < y < 320 for x, y in positions))
         self.assertEqual(len({x for x, _ in positions}), 1)
         self.assertEqual([y for _, y in positions], sorted(y for _, y in positions))
-        self.assertEqual(len(calls), 20)
+        self.assertEqual(len(calls), 10)
         self.assertEqual(calls[0].args[5], (0, 0, 0))
         self.assertEqual(calls[1].args[5], (255, 255, 255))
         self.assertEqual(calls[0].args[2], calls[1].args[2])
@@ -1090,7 +1140,7 @@ class RotationLabelTests(unittest.TestCase):
 
     def test_multiple_pose_labels_fit_a_small_frame(self):
         labels, positions, _ = self.render(pose_count=2, frame_width=100, frame_height=100)
-        self.assertEqual(len(labels), 10)
+        self.assertEqual(len(labels), 5)
         self.assertTrue(all(0 <= x < 100 and 0 < y < 100 for x, y in positions))
 
     def test_rotation_label_font_scales_with_video_resolution(self):
@@ -1149,6 +1199,80 @@ class StatusOverlayTests(unittest.TestCase):
         colors = self.render(pose_names=['Exercise'], pose_matches=[('pose', 1.0)],
                              pose_cues=['Good alignment'])
         self.assertEqual(colors, [(0, 255, 0), (0, 255, 0)])
+
+
+class MissingArmLandmarkTests(unittest.TestCase):
+    @staticmethod
+    def make_landmarks(offset=0):
+        return [SimpleNamespace(x=offset + index, y=offset + index + 1,
+                                z=offset + index + 2, visibility=1.0)
+                for index in range(33)]
+
+    def setUp(self):
+        self.previous = {}
+        self.reuse = load_function('_reuse_missing_arm_landmarks',
+                                   {'copy': __import__('copy'), 'math': math},
+                                   source='pose_analysis.py')
+
+    def test_missing_joint_reuses_previous_position_and_keeps_low_confidence(self):
+        normalized = self.make_landmarks()
+        world = self.make_landmarks(100)
+        detection = SimpleNamespace(pose_landmarks=[normalized],
+                                    pose_world_landmarks=[world])
+        self.reuse(detection, self.previous)
+
+        normalized = self.make_landmarks(200)
+        world = self.make_landmarks(300)
+        normalized[13].visibility = 0.1
+        world[13].visibility = 0.1
+        detection = SimpleNamespace(pose_landmarks=[normalized],
+                                    pose_world_landmarks=[world])
+        self.reuse(detection, self.previous)
+
+        self.assertEqual(detection.pose_landmarks[0][13].x, 13)
+        self.assertEqual(detection.pose_world_landmarks[0][13].x, 113)
+        self.assertEqual(detection.pose_world_landmarks[0][13].visibility, 0.1)
+
+    def test_new_valid_joint_position_refreshes_the_cached_position(self):
+        initial = SimpleNamespace(pose_landmarks=[self.make_landmarks()],
+                                  pose_world_landmarks=[self.make_landmarks(100)])
+        self.reuse(initial, self.previous)
+
+        updated_normalized = self.make_landmarks(200)
+        updated_world = self.make_landmarks(300)
+        updated_normalized[13].x = 42
+        updated_world[13].x = 142
+        updated = SimpleNamespace(pose_landmarks=[updated_normalized],
+                                  pose_world_landmarks=[updated_world])
+        self.reuse(updated, self.previous)
+
+        missing_normalized = self.make_landmarks(400)
+        missing_world = self.make_landmarks(500)
+        missing_normalized[13].visibility = 0.1
+        missing_world[13].visibility = 0.1
+        missing = SimpleNamespace(pose_landmarks=[missing_normalized],
+                                  pose_world_landmarks=[missing_world])
+        self.reuse(missing, self.previous)
+
+        self.assertEqual(missing.pose_landmarks[0][13].x, 42)
+        self.assertEqual(missing.pose_world_landmarks[0][13].x, 142)
+
+    def test_absent_joint_reuses_position_and_is_marked_unavailable(self):
+        initial = SimpleNamespace(pose_landmarks=[self.make_landmarks()],
+                                  pose_world_landmarks=[self.make_landmarks(100)])
+        self.reuse(initial, self.previous)
+
+        normalized = self.make_landmarks(200)
+        world = self.make_landmarks(300)
+        normalized[13] = None
+        world[13] = None
+        detection = SimpleNamespace(pose_landmarks=[normalized],
+                                    pose_world_landmarks=[world])
+        self.reuse(detection, self.previous)
+
+        self.assertEqual(detection.pose_landmarks[0][13].x, 13)
+        self.assertEqual(detection.pose_world_landmarks[0][13].x, 113)
+        self.assertEqual(detection.pose_world_landmarks[0][13].visibility, 0.0)
 
 
 if __name__ == '__main__':

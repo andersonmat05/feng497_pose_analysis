@@ -483,10 +483,10 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
   landmarks = [11, 12, 13, 14, 15, 16]
 
   rotation_labels = []
-  for i in range(len(pose_landmarks_list)):
+  for i in range(min(1, len(pose_landmarks_list), len(pose_world_landmarks_list),
+                     len(pose_rotations))):
     pose_landmarks = pose_landmarks_list[i]
     pose_world_landmarks = pose_world_landmarks_list[i]
-    pose_prefix = f'POSE {i + 1} | ' if len(pose_landmarks_list) > 1 else ''
 
     height, width, _ = annotated_image.shape
     template = pose_templates[i] if pose_templates and i < len(pose_templates) else None
@@ -532,7 +532,7 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
       else:
         angle_text = 'Y:-- P:-- R:--'
 
-      rotation_labels.append(f'{pose_prefix}{label} ({confidence:.2f}) {angle_text}')
+      rotation_labels.append(f'{label} ({confidence:.2f}) {angle_text}')
 
     spine_yaw, spine_pitch, spine_roll, spine_basis = calculate_spine_rotations(
         pose_world_landmarks)
@@ -549,12 +549,11 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
         spine_text = f'Y:{spine_yaw:.1f} P:{spine_pitch:.1f} R:{spine_roll:.1f}'
       else:
         spine_text = 'Y:-- P:-- R:--'
-      rotation_labels.append(
-          f'{pose_prefix}SPINE ({spine_visibility:.2f}) {spine_text}')
+      rotation_labels.append(f'SPINE ({spine_visibility:.2f}) {spine_text}')
 
-    if not pose_cues and pose_matches and i < len(pose_matches) and pose_matches[i] is not None:
+    if not pose_cues and pose_matches and pose_matches[0] is not None:
       pose_id, similarity = pose_matches[i]
-      rotation_labels.append(f'{pose_prefix}MATCH ID:{pose_id} SIM:{similarity:.2f}')
+      rotation_labels.append(f'MATCH ID:{pose_id} SIM:{similarity:.2f}')
 
   if rotation_labels:
     margin = max(4, int(min(width, height) * 0.02))
@@ -575,17 +574,17 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
 
   # Keep coaching separate from the diagnostic angles at the top of the frame.
   lines = []
-  for i, name in enumerate(pose_names or ()):
-    prefix = f'Person {i + 1}  ' if len(pose_names) > 1 else ''
-    if name:
-      match = pose_matches[i] if pose_matches and i < len(pose_matches) else None
-      score = f'   {match[1] * 100:.0f}/100' if match else ''
-      lines.append((f'{prefix}{name}{score}', 0.6, (0, 255, 0)))
-    if pose_cues and i < len(pose_cues) and pose_cues[i]:
-      cue_color = ((220, 15, 15) if low_visibility else
-                   (50, 255, 70) if pose_cues[i] == 'Good alignment' else
-                   (255, 240, 30))
-      lines.append(((prefix if not name else '') + pose_cues[i], 0.6, cue_color))
+  name = pose_names[0] if pose_names else ''
+  match = pose_matches[0] if pose_matches else None
+  cue = pose_cues[0] if pose_cues else ''
+  if name:
+    score = f'   {match[1] * 100:.0f}/100' if match else ''
+    lines.append((f'{name}{score}', 0.6, (0, 255, 0)))
+  if cue:
+    cue_color = ((220, 15, 15) if low_visibility else
+                 (50, 255, 70) if cue == 'Good alignment' else
+                 (255, 240, 30))
+    lines.append((cue, 0.6, cue_color))
 
   if lines:
     spacing = min(round(38 * resolution_scale), height // (2 * len(lines)))

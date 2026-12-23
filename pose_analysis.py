@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 import math
 import sys
@@ -17,6 +18,67 @@ from pose_session import PoseSession, show_session_summary
 
 MODEL_REPO = 'litert-community/MediaPipe-PoseLandmarker-Heavy'
 MODEL_FILENAME = 'pose_landmarker_heavy.task'
+
+
+def _keep_first_pose(detection_result):
+  """Discard all but the first person's outputs from a pose detection."""
+  for result_name in ('pose_landmarks', 'pose_world_landmarks', 'segmentation_masks'):
+    results = getattr(detection_result, result_name, None)
+    if results is not None:
+      del results[1:]
+  return detection_result
+
+
+def _reuse_missing_arm_landmarks(detection_result, previous_landmarks):
+  """Reuse the last reliable arm landmarks when the current ones are missing."""
+  normalized_poses = getattr(detection_result, 'pose_landmarks', None)
+  world_poses = getattr(detection_result, 'pose_world_landmarks', None)
+
+  if not normalized_poses or not world_poses:
+    return
+
+  arm_landmark_indices = range(11, 23)
+
+  def reliable(landmark):
+    try:
+      return (0.5 <= landmark.visibility <= 1.0 and
+              all(math.isfinite(value)
+                  for value in (landmark.x, landmark.y, landmark.z)))
+    except (AttributeError, TypeError, ValueError):
+      return False
+
+  def reuse_position(current, previous):
+    reused = copy.copy(previous)
+    try:
+      reused.visibility = current.visibility if current is not None else 0.0
+    except (AttributeError, TypeError, ValueError):
+      pass
+    return reused
+
+  normalized = list(normalized_poses[0])
+  world = list(world_poses[0])
+  for joint_index in arm_landmark_indices:
+    current_normalized = normalized[joint_index] if joint_index < len(normalized) else None
+    current_world = world[joint_index] if joint_index < len(world) else None
+    if reliable(current_normalized) and reliable(current_world):
+      previous_landmarks[joint_index] = current_normalized, current_world
+      continue
+    if joint_index not in previous_landmarks:
+      continue
+
+    previous_normalized, previous_world = previous_landmarks[joint_index]
+    normalized_landmark = reuse_position(current_normalized, previous_normalized)
+    world_landmark = reuse_position(current_world, previous_world)
+    while len(normalized) <= joint_index:
+      normalized.append(None)
+    while len(world) <= joint_index:
+      world.append(None)
+    normalized[joint_index] = normalized_landmark
+    world[joint_index] = world_landmark
+
+  normalized_poses[0] = normalized
+  world_poses[0] = world
+
 
 def match_pose_template(rotations, spine_rotations, templates, *, live=False):
   """Return a live assessment or the original (ID, normalized score) pair."""
@@ -74,6 +136,7 @@ def run(model: str,
   options = vision.PoseLandmarkerOptions(
       base_options=base_options,
       running_mode=vision.RunningMode.VIDEO,
+      num_poses=1,
       output_segmentation_masks=not headless)
   
   try:
@@ -85,6 +148,7 @@ def run(model: str,
       options = vision.PoseLandmarkerOptions(
           base_options=base_options,
           running_mode=vision.RunningMode.VIDEO,
+          num_poses=1,
           output_segmentation_masks=not headless)
       detector = vision.PoseLandmarker.create_from_options(options)
     else:
@@ -143,6 +207,7 @@ def run(model: str,
 
   frame_count = 0
   last_timestamp_ms = -1
+  last_arm_landmarks = {}
   preview = None
   while cap.isOpened():
     success, frame = cap.read()
@@ -166,6 +231,8 @@ def run(model: str,
 
     # STEP 4: Detect pose landmarks from the input image.
     detection_result = detector.detect_for_video(mp_image, timestamp_ms)
+    _keep_first_pose(detection_result)
+    _reuse_missing_arm_landmarks(detection_result, last_arm_landmarks)
 
     # Check quality
     low_visibility = False
@@ -174,50 +241,46 @@ def run(model: str,
     pose_names = []
     pose_cues = []
     matched_templates = []
-    assessments = []
+    assessment = None
     if detection_result.pose_world_landmarks:
-      for landmarks_res in detection_result.pose_world_landmarks:
-            rotations = get_pose_rotations(landmarks_res)
-            pose_rotations.append(rotations)
+      landmarks_res = detection_result.pose_world_landmarks[0]
+      rotations = get_pose_rotations(landmarks_res)
+      pose_rotations.append(rotations)
 
-            # Check torso and arm landmarks, skipping hands to avoid over-sensitivity
-            visibility_check_landmarks = [landmarks_res[idx]
-                                           for idx in (11, 12, 13, 14, 15, 16, 23, 24)]
-            low_vis_count = sum(1 for lm in visibility_check_landmarks if not 0.5 <= lm.visibility <= 1.0)
-            pose_low_visibility = low_vis_count >= 2
-            low_visibility = low_visibility or pose_low_visibility
-            spine_rotations = calculate_spine_rotations(landmarks_res)
-            if min(landmarks_res[idx].visibility for idx in (11, 12, 23, 24)) < 0.5:
-                spine_rotations = (None, None, None, None)
-            if not pose_low_visibility:
-                csv_recorder.write(frame_count, timestamp_ms, rotations, spine_rotations)
-            assessment = (match_pose_template(rotations, spine_rotations, pose_templates, live=True)
-                          if low_vis_count == 0 else None)
-            assessments.append(assessment)
-            if headless:
-                continue
-            if assessment:
-                pose_matches.append((assessment.pose_id, assessment.score / 100))
-                pose_names.append(pose_template_names[assessment.pose_id])
-                pose_cues.append(assessment.cue if pose_names[-1] else '')
-                matched_templates.append(pose_templates_by_id[assessment.pose_id])
-            else:
-                pose_matches.append(None)
-                pose_names.append('')
-                matched_templates.append(None)
-                if low_vis_count:
-                    pose_cues.append('Keep shoulders, arms and hips in view')
-                elif not pose_templates:
-                    pose_cues.append('No pose templates loaded')
-                else:
-                    pose_cues.append('No clear pose match')
+      # Check torso and arm landmarks, skipping hands to avoid over-sensitivity
+      visibility_check_landmarks = [landmarks_res[idx]
+                                     for idx in (11, 12, 13, 14, 15, 16, 23, 24)]
+      low_vis_count = sum(1 for lm in visibility_check_landmarks
+                          if not 0.5 <= lm.visibility <= 1.0)
+      low_visibility = low_vis_count >= 2
+      spine_rotations = calculate_spine_rotations(landmarks_res)
+      if min(landmarks_res[idx].visibility for idx in (11, 12, 23, 24)) < 0.5:
+        spine_rotations = (None, None, None, None)
+      if not low_visibility:
+        csv_recorder.write(frame_count, timestamp_ms, rotations, spine_rotations)
+      assessment = (match_pose_template(rotations, spine_rotations, pose_templates, live=True)
+                    if low_vis_count == 0 else None)
+      if not headless:
+        if assessment:
+          pose_matches.append((assessment.pose_id, assessment.score / 100))
+          pose_names.append(pose_template_names[assessment.pose_id])
+          pose_cues.append(assessment.cue if pose_names[-1] else '')
+          matched_templates.append(pose_templates_by_id[assessment.pose_id])
+        else:
+          pose_matches.append(None)
+          pose_names.append('')
+          matched_templates.append(None)
+          if low_vis_count:
+            pose_cues.append('Keep shoulders, arms and hips in view')
+          elif not pose_templates:
+            pose_cues.append('No pose templates loaded')
+          else:
+            pose_cues.append('No clear pose match')
     else:
         # No pose detected is also a form of low visibility/quality
         low_visibility = True
 
-    # MediaPipe is configured for one person. Do not mix multiple people's
-    # poses into a single sequence if a detector returns more than one.
-    session.observe(assessments[0] if len(assessments) == 1 else None, timestamp_ms)
+    session.observe(assessment, timestamp_ms)
     if headless:
       continue
 
