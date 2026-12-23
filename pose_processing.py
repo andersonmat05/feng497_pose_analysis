@@ -476,12 +476,6 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
   resolution_scale = max(0.1, min(width, height) / 480)
   font_scale = 0.8 * resolution_scale
   thickness = max(1, int(round(2 * resolution_scale)))
-  if low_visibility:
-    text = "Low Visibility"
-    text_size = cv2.getTextSize(text, font, font_scale, thickness)[0]
-    text_x = (width - text_size[0]) // 2
-    cv2.putText(annotated_image, text, (text_x, int(50 * resolution_scale)), font, font_scale,
-                (255, 0, 0), thickness, cv2.LINE_AA)
 
   # Define specific landmarks and connections for shoulders, arms, and hands
   # 11: L shoulder, 12: R shoulder, 13: L elbow, 14: R elbow, 15: L wrist, 16: R wrist
@@ -586,21 +580,27 @@ def draw_landmarks_on_image(rgb_image, detection_result, pose_rotations, low_vis
     if name:
       match = pose_matches[i] if pose_matches and i < len(pose_matches) else None
       score = f'   {match[1] * 100:.0f}/100' if match else ''
-      lines.append((f'{prefix}{name}{score}', 0.85))
+      lines.append((f'{prefix}{name}{score}', 0.6, (0, 255, 0)))
     if pose_cues and i < len(pose_cues) and pose_cues[i]:
-      lines.append(((prefix if not name else '') + pose_cues[i], 0.6))
+      cue_color = ((220, 15, 15) if low_visibility else
+                   (50, 255, 70) if pose_cues[i] == 'Good alignment' else
+                   (255, 240, 30))
+      lines.append(((prefix if not name else '') + pose_cues[i], 0.6, cue_color))
 
   if lines:
     spacing = min(round(38 * resolution_scale), height // (2 * len(lines)))
     top = height - spacing * len(lines)
-    cv2.rectangle(annotated_image, (0, top), (width, height), (16, 24, 32), -1)
-    for index, (text, size) in enumerate(lines):
+    for index, (text, size, background_color) in enumerate(lines):
+      line_top = top + index * spacing
+      line_bottom = min(height, line_top + spacing)
+      cv2.rectangle(annotated_image, (0, line_top), (width, line_bottom),
+                    background_color, -1)
       scale = min(size * resolution_scale, spacing / 42)
       text_width = cv2.getTextSize(text, font, scale, thickness)[0][0]
       scale *= min(1, width * 0.94 / max(1, text_width))
       w, h = cv2.getTextSize(text, font, scale, thickness)[0]
-      position = ((width - w) // 2, top + index * spacing + (spacing + h) // 2)
-      color = (100, 235, 210) if size > 0.6 else (255, 255, 255)
-      cv2.putText(annotated_image, text, position, font, scale, color, thickness, cv2.LINE_AA)
+      position = ((width - w) // 2, line_top + (spacing + h) // 2)
+      cv2.putText(annotated_image, text, position, font, scale, (0, 0, 0), thickness,
+                  cv2.LINE_AA)
 
   return annotated_image

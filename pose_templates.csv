@@ -1,8 +1,8 @@
 pose_id,name,l_sh_yaw,l_sh_pitch,l_sh_roll,l_el_yaw,l_el_pitch,l_el_roll,r_sh_yaw,r_sh_pitch,r_sh_roll,r_el_yaw,r_el_pitch,r_el_roll,spine_yaw,spine_pitch,spine_roll
 rest,,-70,0,0,-10,-10,120,90,10,10,20,10,0,-180,0,180
-shoulder_abduction_r,Shoulder Abduction Right,-70,0,0,0,0,90,-70,-10,30,-15,20,70,-180,0,180
-shoulder_abduction_l,Shoulder Abduction Left,70,-10,-30,15,20,-70,70,0,0,0,0,-90,-180,0,180
-shoulder_adduction_r,Shoulder Adduction Right,-80,0,0,-10,0,50,90,30,30,30,-20,-180,180,0,180
-shoulder_adduction_l,Shoulder Adduction Left,-90,30,-30,-30,-20,180,80,0,0,10,0,-50,180,0,180
+shoulder_abduction_r,Shoulder Abduction (Right),-70,0,0,0,0,90,-70,-10,30,-15,20,70,-180,0,180
+shoulder_abduction_l,Shoulder Abduction (Left),70,-10,-30,15,20,-70,70,0,0,0,0,-90,-180,0,180
+shoulder_adduction_r,Shoulder Adduction (Right),-80,0,0,-10,0,50,90,30,30,30,-20,-180,180,0,180
+shoulder_adduction_l,Shoulder Adduction (Left),-90,30,-30,-30,-20,180,80,0,0,10,0,-50,180,0,180
 shoulder_extension,Shoulder Extension,-50,0,30,0,0,-180,50,-10,-25,-0,0,160,180,0,180
 shoulder_flexion,Shoulder Flexion,41.27500881,-9.264451998,-24.28240628,16.01215883,40.15383588,-20.14761788,-41.27500881,-9.264451998,24.28240628,-16.01215883,40.15383588,20.14761788,180,0,180

@@ -26,6 +26,7 @@ def load_function(name, namespace, source='pose_processing.py'):
         namespace.setdefault('PoseSession', PoseSession)
         namespace.setdefault('show_session_summary', Mock())
         namespace.setdefault('sg', Mock())
+        namespace.setdefault('_load_ui', lambda: (namespace['sg'], namespace.get('VideoPreview')))
         namespace.setdefault('always_write', False)
     tree = _source_tree(source)
     function = deepcopy(next(node for node in tree.body
@@ -185,7 +186,8 @@ class VideoSourceTests(unittest.TestCase):
 
     def test_main_exits_without_popup_when_selection_is_cancelled(self):
         parser = Mock()
-        parser.parse_args.return_value = SimpleNamespace(model='model', video=None, delegate='cpu')
+        parser.parse_args.return_value = SimpleNamespace(model='model', video=None, delegate='cpu',
+                                                        headless=False, preview=False)
         popup_ok = Mock()
         run = Mock()
         main = load_function(
@@ -1121,6 +1123,32 @@ class RotationLabelTests(unittest.TestCase):
         self.assertEqual(large_warning.args[4], small_warning.args[4] * 2)
         self.assertEqual(large_warning.args[2][1], small_warning.args[2][1] * 2)
         self.assertEqual(large_warning.args[6], small_warning.args[6] * 2)
+
+
+class StatusOverlayTests(unittest.TestCase):
+    @staticmethod
+    def render(low_visibility=False, pose_names=None, pose_matches=None, pose_cues=None):
+        cv2 = Mock(FONT_HERSHEY_SIMPLEX=0, LINE_AA=0)
+        cv2.getTextSize.return_value = ((100, 20), 0)
+        namespace = dict(cv2=cv2, np=SimpleNamespace(copy=lambda frame: frame),
+                         math=math, draw_world_skeleton=Mock())
+        draw = load_function('draw_landmarks_on_image', namespace)
+        result = SimpleNamespace(pose_landmarks=[], pose_world_landmarks=[])
+        draw(SimpleNamespace(shape=(320, 640, 3)), result, [], low_visibility,
+             pose_matches, pose_names, pose_cues)
+        return [call.args[3] for call in cv2.rectangle.call_args_list]
+
+    def test_low_visibility_uses_red_background(self):
+        self.assertIn((255, 0, 0), self.render(low_visibility=True))
+
+    def test_corrective_cue_uses_yellow_background(self):
+        colors = self.render(pose_names=[''], pose_cues=['Raise your left shoulder'])
+        self.assertIn((255, 255, 0), colors)
+
+    def test_matched_pose_and_good_alignment_use_green_background(self):
+        colors = self.render(pose_names=['Exercise'], pose_matches=[('pose', 1.0)],
+                             pose_cues=['Good alignment'])
+        self.assertEqual(colors, [(0, 255, 0), (0, 255, 0)])
 
 
 if __name__ == '__main__':

@@ -1,10 +1,11 @@
 import argparse
+import json
 import math
+import sys
 import time
 from typing import Optional, Sequence
 
 import cv2
-import PySimpleGUI as sg
 from huggingface_hub import hf_hub_download
 import mediapipe as mp
 from mediapipe.tasks import python
@@ -13,12 +14,9 @@ from pose_io import (RECORDED_JOINTS, PoseCsvRecorder, create_pose_template_csv,
                      get_csv_path, get_pose_template_csv_path, load_pose_templates)
 from pose_processing import calculate_spine_rotations, draw_landmarks_on_image, get_pose_rotations
 from pose_session import PoseSession, show_session_summary
-from pose_view import VideoPreview
 
 MODEL_REPO = 'litert-community/MediaPipe-PoseLandmarker-Heavy'
 MODEL_FILENAME = 'pose_landmarker_heavy.task'
-
-always_write = True
 
 def match_pose_template(rotations, spine_rotations, templates, *, live=False):
   """Return a live assessment or the original (ID, normalized score) pair."""
@@ -40,19 +38,35 @@ DELEGATES = {
 }
 
 
+def _load_ui():
+  import PySimpleGUI as sg
+  from pose_view import VideoPreview
+  return sg, VideoPreview
+
+
 def run(model: str,
         video_source: str,
-        delegate: python.BaseOptions.Delegate = python.BaseOptions.Delegate.CPU
-        ) -> None:
+        delegate: python.BaseOptions.Delegate = python.BaseOptions.Delegate.CPU,
+        *, headless: bool = False
+        ) -> Optional[PoseSession]:
   """Detects the pose landmarks in a video file or webcam.
 
   Args:
     model: Path of the pose landmarker model bundle.
     video_source: Path of the video file or camera index as string.
     delegate: The hardware to run the model on.
+    headless: Skip all UI and raise errors instead of opening dialogs.
   """
+  if not headless:
+    sg, VideoPreview = _load_ui()
+
+  def report_error(message):
+    if headless:
+      raise RuntimeError(message)
+    sg.popup_ok(message)
+
   if not video_source:
-    sg.popup_ok('No video source specified. Please select a video file or use webcam.')
+    report_error('No video source specified. Please select a video file or use webcam.')
     return
 
   # STEP 2: Create an PoseLandmarker object.
@@ -60,18 +74,18 @@ def run(model: str,
   options = vision.PoseLandmarkerOptions(
       base_options=base_options,
       running_mode=vision.RunningMode.VIDEO,
-      output_segmentation_masks=True)
+      output_segmentation_masks=not headless)
   
   try:
     detector = vision.PoseLandmarker.create_from_options(options)
   except Exception as e:
     if delegate == python.BaseOptions.Delegate.GPU:
-      print(f"Error: GPU delegate not supported or failed to initialize. Falling back to CPU. ({e})")
+      print(f"GPU initialization failed. Falling back to CPU. ({e})", file=sys.stderr)
       base_options = python.BaseOptions(model_asset_path=model, delegate=python.BaseOptions.Delegate.CPU)
       options = vision.PoseLandmarkerOptions(
           base_options=base_options,
           running_mode=vision.RunningMode.VIDEO,
-          output_segmentation_masks=True)
+          output_segmentation_masks=not headless)
       detector = vision.PoseLandmarker.create_from_options(options)
     else:
       raise e
@@ -85,14 +99,14 @@ def run(model: str,
 
   cap = cv2.VideoCapture(cap_source)
   if not cap.isOpened():
-    print(f"Error: Could not open video source {video_source}")
     cap.release()
     detector.close()
-    sg.popup_ok(f"Unable to open video source:\n{video_source}\n\n"
+    report_error(f"Unable to open video source:\n{video_source}\n\n"
                    "Check that the path is valid and accessible, then retry.")
     return
 
-  print("Starting video analysis. Press 'q' to quit.")
+  if not headless:
+    print("Starting video analysis. Press 'q' to quit.")
 
   csv_path = get_csv_path(video_source, cap_source)
   try:
@@ -100,7 +114,7 @@ def run(model: str,
   except PermissionError:
     cap.release()
     detector.close()
-    sg.popup_ok(f"Unable to write output file:\n{csv_path}\n\n"
+    report_error(f"Unable to write output file:\n{csv_path}\n\n"
                    "Close the file if it is open, then retry.")
     return
 
@@ -111,7 +125,7 @@ def run(model: str,
     csv_recorder.close()
     cap.release()
     detector.close()
-    sg.popup_ok(f"Unable to create pose-label template:\n{pose_template_path}\n\n"
+    report_error(f"Unable to create pose-label template:\n{pose_template_path}\n\n"
                 "Check that the folder is writable, then retry.")
     return
   try:
@@ -120,7 +134,7 @@ def run(model: str,
     csv_recorder.close()
     cap.release()
     detector.close()
-    sg.popup_ok(f"Unable to read pose templates:\n{pose_template_path}\n\n{e}")
+    report_error(f"Unable to read pose templates:\n{pose_template_path}\n\n{e}")
     return
   pose_template_names = {template['pose_id']: template['name'].strip()
                          for template in pose_templates}
@@ -175,11 +189,13 @@ def run(model: str,
             spine_rotations = calculate_spine_rotations(landmarks_res)
             if min(landmarks_res[idx].visibility for idx in (11, 12, 23, 24)) < 0.5:
                 spine_rotations = (None, None, None, None)
-            if not pose_low_visibility or always_write:
+            if not pose_low_visibility:
                 csv_recorder.write(frame_count, timestamp_ms, rotations, spine_rotations)
             assessment = (match_pose_template(rotations, spine_rotations, pose_templates, live=True)
                           if low_vis_count == 0 else None)
             assessments.append(assessment)
+            if headless:
+                continue
             if assessment:
                 pose_matches.append((assessment.pose_id, assessment.score / 100))
                 pose_names.append(pose_template_names[assessment.pose_id])
@@ -201,7 +217,9 @@ def run(model: str,
 
     # MediaPipe is configured for one person. Do not mix multiple people's
     # poses into a single sequence if a detector returns more than one.
-    session.observe(assessments[0] if len(assessments) == 1 else None)
+    session.observe(assessments[0] if len(assessments) == 1 else None, timestamp_ms)
+    if headless:
+      continue
 
     # STEP 5: Process the detection result. Visualize it.
     annotated_image = draw_landmarks_on_image(rgb_frame, detection_result, pose_rotations,
@@ -219,11 +237,18 @@ def run(model: str,
   if preview is not None:
     preview.close()
   detector.close()
-  show_session_summary(session, sg)
+  if headless:
+    if not frame_count:
+      raise RuntimeError(f"No frames decoded from {video_source}")
+    session.results()
+  else:
+    show_session_summary(session, sg)
+  return session
 
 
 def select_file() -> tuple[Optional[str], str]:
   """Shows a dialog to select a video file or use webcam and hardware delegate."""
+  sg, _ = _load_ui()
   layout = [
       [sg.Text('Select a video file or use webcam for analysis')],
       [sg.Input(key='-FILE-'), sg.FileBrowse(file_types=(("Video Files", "*.mp4 *.avi *.mov *.mkv"), ("All Files", "*.*")))],
@@ -257,8 +282,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
       default=None)
   parser.add_argument(
       '--video',
-      help='Path of the input video file or camera index.',
+      help='Video path or camera index. Runs headlessly by default and prints JSON.',
       default=None)
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument('--headless', action='store_true', help='Require --video and skip all windows.')
+  mode.add_argument('--preview', action='store_true', help='Show preview and results for --video.')
   parser.add_argument(
       '--delegate',
       help='Hardware to run the model on.',
@@ -266,23 +294,37 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
       default='cpu')
   args = parser.parse_args(argv)
 
-  model_path = args.model or hf_hub_download(
-      repo_id=MODEL_REPO, filename=MODEL_FILENAME)
   video_source = args.video
   delegate_str = args.delegate
+  headless = video_source is not None and not args.preview
 
   if video_source is None:
-    video_source, gui_delegate = select_file()
-    # Use GUI delegate only if not provided via CLI (CLI default is 'cpu')
-    # However, since argparse default is 'cpu', we need to check if it was explicitly passed.
-    # To keep it simple, if video_source was not provided (triggering GUI), we use GUI delegate.
-    delegate_str = gui_delegate
+    if args.headless:
+      parser.error('--headless requires --video')
+    video_source, delegate_str = select_file()
 
   if video_source is None:
     print('No video source selected. Exiting.')
     return
 
-  run(model_path, video_source, DELEGATES[delegate_str])
+  model_path = args.model or hf_hub_download(
+      repo_id=MODEL_REPO, filename=MODEL_FILENAME)
+  try:
+    session = run(model_path, video_source, DELEGATES[delegate_str], headless=headless)
+  except (RuntimeError, OSError, ValueError) as error:
+    if headless:
+      parser.exit(1, f'{error}\n')
+    raise
+  if headless:
+    rows, general = session.results()
+    print(json.dumps({
+        'general_score': general,
+        'exercises': [
+            {'pose_id': pose_id, 'name': name, 'count': count, 'average_score': average,
+             'repetitions': [
+                 {'score': score, 'reach_ms': timing.reach_ms, 'return_ms': timing.return_ms}
+                 for score, timing in zip(session.scores[pose_id], session.timings[pose_id])]}
+            for name, pose_id, count, average in rows]}))
 
 
 if __name__ == '__main__':

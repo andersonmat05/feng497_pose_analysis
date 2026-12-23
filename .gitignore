@@ -46,7 +46,8 @@ htmlcov/
 ._*
 
 # Custom folder icons
-Icon
+Icon
+
 
 # Volume root files
 .DocumentRevisions-V100
@@ -99,3 +100,5 @@ cmake-build-*/
 
 # IntelliJ build output
 out/
+webcam.csv
+/.junie/
