@@ -30,7 +30,7 @@ def _keep_first_pose(detection_result):
 
 
 def _reuse_missing_arm_landmarks(detection_result, previous_landmarks):
-  """Reuse the last reliable arm landmarks when the current ones are missing."""
+  """Fill missing arm landmarks with elbow interpolation or the last reliable positions."""
   normalized_poses = getattr(detection_result, 'pose_landmarks', None)
   world_poses = getattr(detection_result, 'pose_world_landmarks', None)
 
@@ -38,6 +38,7 @@ def _reuse_missing_arm_landmarks(detection_result, previous_landmarks):
     return
 
   arm_landmark_indices = range(11, 23)
+  elbow_neighbors = {13: (11, 15), 14: (12, 16)}
 
   def reliable(landmark):
     try:
@@ -47,6 +48,9 @@ def _reuse_missing_arm_landmarks(detection_result, previous_landmarks):
     except (AttributeError, TypeError, ValueError):
       return False
 
+  def landmark_at(landmarks, index):
+    return landmarks[index] if index < len(landmarks) else None
+
   def reuse_position(current, previous):
     reused = copy.copy(previous)
     try:
@@ -55,14 +59,46 @@ def _reuse_missing_arm_landmarks(detection_result, previous_landmarks):
       pass
     return reused
 
+  def interpolate_position(start, end, current):
+    interpolated = copy.copy(current) if current is not None else copy.copy(start)
+    interpolated.x = (start.x + end.x) / 2
+    interpolated.y = (start.y + end.y) / 2
+    interpolated.z = (start.z + end.z) / 2
+    try:
+      interpolated.visibility = current.visibility if current is not None else 0.0
+    except (AttributeError, TypeError, ValueError):
+      pass
+    return interpolated
+
   normalized = list(normalized_poses[0])
   world = list(world_poses[0])
   for joint_index in arm_landmark_indices:
-    current_normalized = normalized[joint_index] if joint_index < len(normalized) else None
-    current_world = world[joint_index] if joint_index < len(world) else None
+    current_normalized = landmark_at(normalized, joint_index)
+    current_world = landmark_at(world, joint_index)
     if reliable(current_normalized) and reliable(current_world):
       previous_landmarks[joint_index] = current_normalized, current_world
       continue
+
+    if joint_index in elbow_neighbors:
+      shoulder_index, hand_index = elbow_neighbors[joint_index]
+      normalized_shoulder = landmark_at(normalized, shoulder_index)
+      normalized_hand = landmark_at(normalized, hand_index)
+      world_shoulder = landmark_at(world, shoulder_index)
+      world_hand = landmark_at(world, hand_index)
+      if (reliable(normalized_shoulder) and reliable(normalized_hand) and
+          reliable(world_shoulder) and reliable(world_hand)):
+        normalized_landmark = interpolate_position(
+            normalized_shoulder, normalized_hand, current_normalized)
+        world_landmark = interpolate_position(
+            world_shoulder, world_hand, current_world)
+        while len(normalized) <= joint_index:
+          normalized.append(None)
+        while len(world) <= joint_index:
+          world.append(None)
+        normalized[joint_index] = normalized_landmark
+        world[joint_index] = world_landmark
+        continue
+
     if joint_index not in previous_landmarks:
       continue
 

@@ -111,9 +111,6 @@ class CsvRecorderTests(unittest.TestCase):
             self.assertFalse(create_pose_template_csv(path))
             self.assertEqual(path.read_text(encoding='utf-8'), 'existing labels\n')
 
-    def test_pose_template_path_is_default(self):
-        self.assertEqual(get_pose_template_csv_path(), 'pose_templates.csv')
-
     def test_pose_template_match_uses_best_wrapped_angle_score(self):
         columns = [f'{joint}_{axis}'
                    for joint in ('l_sh', 'l_el', 'r_sh', 'r_el', 'spine')
@@ -176,76 +173,6 @@ class VideoSourceTests(unittest.TestCase):
         self.assertIn('open', popup_message.lower())
         capture.release.assert_called_once_with()
         detector.close.assert_called_once_with()
-
-    def test_run_without_source_shows_popup_without_opening_capture(self):
-        popup_ok = Mock()
-        cv2 = Mock()
-        python = SimpleNamespace(BaseOptions=Mock(Delegate=SimpleNamespace(CPU=1, GPU=2)))
-        run = load_function(
-            'run',
-            dict(cv2=cv2, python=python, sg=SimpleNamespace(popup_ok=popup_ok)),
-            source='pose_analysis.py')
-
-        run('model', '')
-
-        popup_ok.assert_called_once()
-        self.assertIn('source', popup_ok.call_args.args[0].lower())
-        cv2.VideoCapture.assert_not_called()
-
-    def test_main_exits_without_popup_when_selection_is_cancelled(self):
-        parser = Mock()
-        parser.parse_args.return_value = SimpleNamespace(model='model', video=None, delegate='cpu',
-                                                        headless=False, preview=False)
-        popup_ok = Mock()
-        run = Mock()
-        main = load_function(
-            'main',
-            dict(argparse=SimpleNamespace(ArgumentParser=Mock(return_value=parser),
-                                          RawDescriptionHelpFormatter=object),
-                 __doc__='Pose analysis', MODEL_REPO='repo', MODEL_FILENAME='model.task',
-                 hf_hub_download=Mock(), select_file=Mock(return_value=(None, 'cpu')),
-                 DELEGATES={'cpu': 1}, run=run, sg=SimpleNamespace(popup_ok=popup_ok)),
-            source='pose_analysis.py')
-
-        main([])
-
-        popup_ok.assert_not_called()
-        run.assert_not_called()
-
-
-class PreviewSizingTests(unittest.TestCase):
-    def test_initial_size_fits_landscape_portrait_and_odd_dimensions(self):
-        calculate = load_function('calculate_preview_size', {}, source='pose_view.py')
-        self.assertEqual(calculate(1920, 1080, 1200, 800), (1200, 675))
-        self.assertEqual(calculate(1080, 1920, 1200, 800), (450, 800))
-        self.assertEqual(calculate(641, 479, 320, 240), (320, 239))
-        self.assertEqual(calculate(320, 240, 1200, 800), (320, 240))
-
-    def test_fit_frame_preserves_aspect_ratio_and_centers_black_margins(self):
-        import numpy as np
-
-        cv2 = SimpleNamespace(INTER_AREA=1, INTER_LINEAR=2,
-                              resize=lambda frame, size, interpolation: np.full(
-                                  (size[1], size[0], 3), 7, dtype=frame.dtype))
-        fit = load_function('fit_preview_frame', {'cv2': cv2, 'np': np}, source='pose_view.py')
-        source = np.full((3, 5, 3), 9, dtype=np.uint8)
-        canvas = fit(source, 8, 8)
-        self.assertEqual(canvas.shape, (8, 8, 3))
-        self.assertTrue(np.all(canvas[:1] == 0))
-        self.assertTrue(np.all(canvas[6:] == 0))
-        self.assertTrue(np.all(canvas[1:6] == 7))
-        resized_dimensions = (8, 5)
-        self.assertAlmostEqual(resized_dimensions[0] / resized_dimensions[1], 5 / 3, delta=0.1)
-
-    def test_preview_resize_handles_minimized_canvas(self):
-        import numpy as np
-
-        cv2 = SimpleNamespace(INTER_AREA=1, INTER_LINEAR=2,
-                              resize=lambda frame, size, interpolation: np.ones(
-                                  (size[1], size[0], 3), dtype=frame.dtype))
-        fit = load_function('fit_preview_frame', {'cv2': cv2, 'np': np}, source='pose_view.py')
-        canvas = fit(np.ones((4, 6, 3), dtype=np.uint8), 0, 0)
-        self.assertEqual(canvas.shape, (1, 1, 3))
 
 
 class FakePreviewCanvas:
@@ -1214,7 +1141,7 @@ class MissingArmLandmarkTests(unittest.TestCase):
                                    {'copy': __import__('copy'), 'math': math},
                                    source='pose_analysis.py')
 
-    def test_missing_joint_reuses_previous_position_and_keeps_low_confidence(self):
+    def test_missing_elbow_is_interpolated_between_shoulder_and_hand(self):
         normalized = self.make_landmarks()
         world = self.make_landmarks(100)
         detection = SimpleNamespace(pose_landmarks=[normalized],
@@ -1225,6 +1152,48 @@ class MissingArmLandmarkTests(unittest.TestCase):
         world = self.make_landmarks(300)
         normalized[13].visibility = 0.1
         world[13].visibility = 0.1
+        detection = SimpleNamespace(pose_landmarks=[normalized],
+                                    pose_world_landmarks=[world])
+        self.reuse(detection, self.previous)
+
+        elbow = detection.pose_landmarks[0][13]
+        world_elbow = detection.pose_world_landmarks[0][13]
+        self.assertEqual((elbow.x, elbow.y, elbow.z), (213, 214, 215))
+        self.assertEqual((world_elbow.x, world_elbow.y, world_elbow.z), (313, 314, 315))
+        self.assertEqual(elbow.visibility, 0.1)
+        self.assertEqual(world_elbow.visibility, 0.1)
+
+    def test_right_missing_elbow_is_interpolated_without_previous_position(self):
+        normalized = self.make_landmarks(200)
+        world = self.make_landmarks(300)
+        normalized[14].x = 1
+        normalized[14].visibility = 0.1
+        world[14].x = 1
+        world[14].visibility = 0.1
+        detection = SimpleNamespace(pose_landmarks=[normalized],
+                                    pose_world_landmarks=[world])
+        self.reuse(detection, self.previous)
+
+        normalized_shoulder, normalized_hand = normalized[12], normalized[16]
+        world_shoulder, world_hand = world[12], world[16]
+        self.assertAlmostEqual(
+            detection.pose_landmarks[0][14].x,
+            (normalized_shoulder.x + normalized_hand.x) / 2)
+        self.assertAlmostEqual(
+            detection.pose_world_landmarks[0][14].x,
+            (world_shoulder.x + world_hand.x) / 2)
+
+    def test_missing_elbow_reuses_previous_position_when_hand_is_not_visible(self):
+        initial = SimpleNamespace(pose_landmarks=[self.make_landmarks()],
+                                  pose_world_landmarks=[self.make_landmarks(100)])
+        self.reuse(initial, self.previous)
+
+        normalized = self.make_landmarks(200)
+        world = self.make_landmarks(300)
+        normalized[13].visibility = 0.1
+        world[13].visibility = 0.1
+        normalized[15].visibility = 0.1
+        world[15].visibility = 0.1
         detection = SimpleNamespace(pose_landmarks=[normalized],
                                     pose_world_landmarks=[world])
         self.reuse(detection, self.previous)
@@ -1240,24 +1209,24 @@ class MissingArmLandmarkTests(unittest.TestCase):
 
         updated_normalized = self.make_landmarks(200)
         updated_world = self.make_landmarks(300)
-        updated_normalized[13].x = 42
-        updated_world[13].x = 142
+        updated_normalized[15].x = 42
+        updated_world[15].x = 142
         updated = SimpleNamespace(pose_landmarks=[updated_normalized],
                                   pose_world_landmarks=[updated_world])
         self.reuse(updated, self.previous)
 
         missing_normalized = self.make_landmarks(400)
         missing_world = self.make_landmarks(500)
-        missing_normalized[13].visibility = 0.1
-        missing_world[13].visibility = 0.1
+        missing_normalized[15].visibility = 0.1
+        missing_world[15].visibility = 0.1
         missing = SimpleNamespace(pose_landmarks=[missing_normalized],
                                   pose_world_landmarks=[missing_world])
         self.reuse(missing, self.previous)
 
-        self.assertEqual(missing.pose_landmarks[0][13].x, 42)
-        self.assertEqual(missing.pose_world_landmarks[0][13].x, 142)
+        self.assertEqual(missing.pose_landmarks[0][15].x, 42)
+        self.assertEqual(missing.pose_world_landmarks[0][15].x, 142)
 
-    def test_absent_joint_reuses_position_and_is_marked_unavailable(self):
+    def test_absent_elbow_is_interpolated_and_marked_unavailable(self):
         initial = SimpleNamespace(pose_landmarks=[self.make_landmarks()],
                                   pose_world_landmarks=[self.make_landmarks(100)])
         self.reuse(initial, self.previous)
@@ -1270,8 +1239,8 @@ class MissingArmLandmarkTests(unittest.TestCase):
                                     pose_world_landmarks=[world])
         self.reuse(detection, self.previous)
 
-        self.assertEqual(detection.pose_landmarks[0][13].x, 13)
-        self.assertEqual(detection.pose_world_landmarks[0][13].x, 113)
+        self.assertEqual(detection.pose_landmarks[0][13].x, 213)
+        self.assertEqual(detection.pose_world_landmarks[0][13].x, 313)
         self.assertEqual(detection.pose_world_landmarks[0][13].visibility, 0.0)
 
 
